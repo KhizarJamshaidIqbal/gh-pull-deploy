@@ -1,11 +1,9 @@
 <?php
 /**
- * GH Pull Deploy — webhook receiver.
+ * GH Pull Deploy — webhook receiver (multi-source).
  *
- * Listens on `?ghpd=webhook` URL (and legacy `?nd_webhook=1` for migration
- * compatibility). GitHub posts JSON push events with an
- * `X-Hub-Signature-256` header containing HMAC-SHA256(payload, secret).
- * On valid push to the configured branch, queues an async deploy.
+ * Listens on `?ghpd=webhook` (and legacy `?nd_webhook=1`). Identifies the
+ * source by trying each source's webhook_secret against the HMAC signature.
  *
  * @package gh-pull-deploy
  */
@@ -29,11 +27,6 @@ class GHPullDeploy_Webhook {
 
         header('Content-Type: text/plain; charset=utf-8');
 
-        $secret = (string) get_option(GHPD_WEBHOOK_SECRET_KEY, '');
-        if ($secret === '') {
-            self::respond(503, 'Webhook secret not configured');
-        }
-
         if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
             self::respond(405, 'POST only');
         }
@@ -44,9 +37,27 @@ class GHPullDeploy_Webhook {
         }
 
         $signature_header = $_SERVER['HTTP_X_HUB_SIGNATURE_256'] ?? '';
-        $expected = 'sha256=' . hash_hmac('sha256', $payload, $secret);
-        if (!hash_equals($expected, $signature_header)) {
-            self::respond(403, 'Signature mismatch');
+        $sources = self::get_sources();
+
+        if (empty($sources)) {
+            self::respond(503, 'No sources configured');
+        }
+
+        $matched_source = null;
+        foreach ($sources as $source) {
+            $secret = (string) ($source['webhook_secret'] ?? '');
+            if ($secret === '') {
+                continue;
+            }
+            $expected = 'sha256=' . hash_hmac('sha256', $payload, $secret);
+            if (hash_equals($expected, $signature_header)) {
+                $matched_source = $source;
+                break;
+            }
+        }
+
+        if ($matched_source === null) {
+            self::respond(403, 'Signature mismatch (no source matched)');
         }
 
         $data = json_decode($payload, true);
@@ -55,44 +66,63 @@ class GHPullDeploy_Webhook {
         }
 
         if (isset($_SERVER['HTTP_X_GITHUB_EVENT']) && $_SERVER['HTTP_X_GITHUB_EVENT'] === 'ping') {
-            self::respond(200, 'pong');
+            self::respond(200, 'pong — matched source: ' . ($matched_source['label'] ?? $matched_source['id']));
         }
 
-        $settings = (array) get_option(GHPD_OPTION_KEY, []);
-        $watch_branch = (string) ($settings['branch'] ?? 'main');
+        $watch_branch = (string) ($matched_source['branch'] ?? 'main');
         $expected_ref = 'refs/heads/' . $watch_branch;
         if (($data['ref'] ?? '') !== $expected_ref) {
-            self::respond(200, 'Ignored: ref ' . ($data['ref'] ?? 'missing') . ' does not match watched branch ' . $watch_branch);
+            self::respond(200, 'Ignored: ref ' . ($data['ref'] ?? 'missing') . ' does not match ' . $watch_branch);
         }
 
-        $lock = get_transient(GHPD_DEPLOY_LOCK_KEY);
-        if ($lock) {
-            self::respond(202, 'Deploy already running, skipping duplicate trigger');
+        $source_id = (string) $matched_source['id'];
+        $lock_key = GHPD_DEPLOY_LOCK_KEY . '_' . $source_id;
+        if (get_transient($lock_key)) {
+            self::respond(202, 'Deploy already running for ' . ($matched_source['label'] ?? $source_id));
         }
 
-        if (!wp_next_scheduled('ghpd_run_webhook_deploy')) {
-            wp_schedule_single_event(time(), 'ghpd_run_webhook_deploy');
+        if (!wp_next_scheduled('ghpd_run_webhook_deploy', [$source_id])) {
+            wp_schedule_single_event(time(), 'ghpd_run_webhook_deploy', [$source_id]);
         }
-
         spawn_cron();
 
         $commit = substr((string) ($data['after'] ?? 'unknown'), 0, 12);
-        self::respond(202, 'Deploy queued for commit ' . $commit);
+        self::respond(202, 'Deploy queued for ' . ($matched_source['label'] ?? $source_id) . ' commit ' . $commit);
     }
 
-    public static function run_async_deploy(): void {
-        set_transient(GHPD_DEPLOY_LOCK_KEY, time(), 5 * MINUTE_IN_SECONDS);
+    public static function run_async_deploy(string $source_id = ''): void {
+        $sources = self::get_sources();
+
+        // Legacy: empty source_id → deploy first source (backward compat).
+        if ($source_id === '' && !empty($sources)) {
+            $source_id = (string) $sources[0]['id'];
+        }
+
+        $source = null;
+        foreach ($sources as $s) {
+            if ((string) ($s['id'] ?? '') === $source_id) {
+                $source = $s;
+                break;
+            }
+        }
+
+        if ($source === null) {
+            self::log_failure("Webhook deploy: source '{$source_id}' not found.", $source_id);
+            return;
+        }
+
+        $lock_key = GHPD_DEPLOY_LOCK_KEY . '_' . $source_id;
+        set_transient($lock_key, time(), 5 * MINUTE_IN_SECONDS);
 
         try {
-            $settings = (array) get_option(GHPD_OPTION_KEY, []);
-            $repo     = (string) ($settings['repo']     ?? '');
-            $branch   = (string) ($settings['branch']   ?? 'main');
-            $stored   = (string) ($settings['token']    ?? '');
-            $mappings = (array)  ($settings['mappings'] ?? []);
+            $repo     = (string) ($source['repo']   ?? '');
+            $branch   = (string) ($source['branch'] ?? 'main');
+            $stored   = (string) ($source['token']  ?? '');
+            $mappings = (array)  ($source['mappings'] ?? []);
 
             $token = self::decrypt_token($stored);
             if ($token === '' || $repo === '' || empty($mappings)) {
-                self::log_failure('Webhook deploy: missing config (token/repo/mappings).');
+                self::log_failure('Webhook deploy: missing config (token/repo/mappings).', $source_id);
                 return;
             }
 
@@ -101,36 +131,40 @@ class GHPullDeploy_Webhook {
 
             $log = (array) get_option(GHPD_LOG_KEY, []);
             $log[] = [
-                'time'    => current_time('mysql'),
-                'success' => (bool) $result['success'],
-                'message' => 'webhook: ' . (string) $result['message'],
-                'commit'  => $result['commit_sha'] ?? null,
-                'log'     => $result['log'] ?? [],
+                'time'      => current_time('mysql'),
+                'success'   => (bool) $result['success'],
+                'message'   => 'webhook: ' . (string) $result['message'],
+                'commit'    => $result['commit_sha'] ?? null,
+                'log'       => $result['log'] ?? [],
+                'source_id' => $source_id,
+                'label'     => (string) ($source['label'] ?? $repo),
             ];
-            update_option(GHPD_LOG_KEY, array_slice($log, -50), false);
+            update_option(GHPD_LOG_KEY, array_slice($log, -100), false);
         } catch (Throwable $e) {
-            self::log_failure('Webhook deploy threw: ' . $e->getMessage());
+            self::log_failure('Webhook deploy threw: ' . $e->getMessage(), $source_id);
         } finally {
-            delete_transient(GHPD_DEPLOY_LOCK_KEY);
+            delete_transient($lock_key);
         }
     }
 
-    private static function log_failure(string $msg): void {
-        $log = (array) get_option(GHPD_LOG_KEY, []);
-        $log[] = [
-            'time'    => current_time('mysql'),
-            'success' => false,
-            'message' => $msg,
-            'commit'  => null,
-            'log'     => [],
-        ];
-        update_option(GHPD_LOG_KEY, array_slice($log, -50), false);
+    private static function get_sources(): array {
+        $sources = get_option(GHPD_SOURCES_KEY);
+        return is_array($sources) ? $sources : [];
     }
 
-    /**
-     * Decrypt a stored token. Same scheme as admin (AES-256-CBC, key from wp_salt('auth')).
-     * Tokens migrated from niagara-deployer decode identically.
-     */
+    private static function log_failure(string $msg, string $source_id = ''): void {
+        $log = (array) get_option(GHPD_LOG_KEY, []);
+        $log[] = [
+            'time'      => current_time('mysql'),
+            'success'   => false,
+            'message'   => $msg,
+            'commit'    => null,
+            'log'       => [],
+            'source_id' => $source_id,
+        ];
+        update_option(GHPD_LOG_KEY, array_slice($log, -100), false);
+    }
+
     private static function decrypt_token(string $stored): string {
         if ($stored === '') {
             return '';
@@ -150,10 +184,7 @@ class GHPullDeploy_Webhook {
         $ct  = substr($raw, 16);
         $key = hash('sha256', wp_salt('auth'), true);
         $pt  = openssl_decrypt($ct, 'aes-256-cbc', $key, OPENSSL_RAW_DATA, $iv);
-        if ($pt === false) {
-            return '';
-        }
-        return $pt;
+        return $pt === false ? '' : $pt;
     }
 
     private static function respond(int $status, string $body): void {
