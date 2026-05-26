@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to **GH Pull Deploy** are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+---
+
+## [0.3.1] — 2026-05-26
+
+### Fixed
+
+- **The manual "Deploy" button did nothing and redirected to the WordPress "All Settings" (`options.php`) page.** The per-source Deploy and Delete `<form>` elements were nested inside the settings `<form action="options.php">`. HTML forbids nested forms, so the browser re-parented the Deploy button into the settings form; clicking it submitted to `options.php` with `action=ghpd_deploy`, which WordPress's options handler does not recognize — it rendered the raw "All Settings" page and the deploy never ran. The Deploy/Delete forms now live **outside** the settings form, and the buttons reference them via the HTML5 `form=""` attribute, so they post correctly to `admin-post.php` (`ghpd_deploy` / `ghpd_delete_source`).
+- `readme.txt` `Stable tag` was stale at `0.2.1`; bumped to match the plugin version.
+
+### Added
+
+- Deploy result feedback. Manual deploy success/failure and source add/delete now surface as dismissible admin notices on the GH Pull Deploy page, so real failures (malformed token, private-repo `404`/`401`, missing mapping, etc.) are visible instead of silent.
+
+### Changed
+
+- The deploy-spinner JavaScript now locates the Deploy button via its `form` attribute, since the button is no longer a child of the form element.
+
+Patch release — bug fix plus user feedback. No behavior change to the webhook receiver, token encryption, or migration logic.
+
+---
+
+## [0.3.0] — 2026-05-15
+
+### Changed
+
+- Admin UI redesigned into a modern GitHub/Vercel-inspired **multi-source dashboard**: collapsible per-source cards, status badges (Ready / Incomplete / No token), inline path-mappings table, per-source webhook setup with copy-to-clipboard buttons, and a sticky save bar.
+
+### Added
+
+- **Multi-source support.** Connect multiple GitHub repositories, each with its own branch, token, mappings, and webhook secret; deploy per source. Existing v1 single-source settings auto-migrate to the v2 multi-source structure on load.
+
+> Backfilled entry — this release originally shipped without a changelog record.
+
+---
+
+## [0.2.1]
+
+### Changed
+
+- Recent deploys list is now collapsible and auto-opens when the most-recent deploy failed, so failures stay visible. Summary line shows count + latest status colorized (green = OK, red = FAIL). No behavior change to deploys, webhook, encryption, or migration.
+
+## [0.2.0]
+
+### Changed
+
+- Renamed from `niagara-deployer` to `gh-pull-deploy` for generic reuse.
+- Configuration moved from hardcoded constants to `wp_options`; the settings UI gained a Mappings table for arbitrary `repo_path → wp_path` pairs.
+- Webhook URL is now `?ghpd=webhook` (the legacy `?nd_webhook=1` URL is still accepted for migrated sites).
+- Class names `Niagara_Deployer*` → `GHPullDeploy_*`; constants `NIAGARA_DEPLOYER_*` → `GHPD_*`.
+
+### Added
+
+- Migration class auto-copies token, webhook secret, and deploy log from the `niagara_deployer_*` option keys on first activation, and seeds a default mapping so existing auto-sync continues uninterrupted.
+
+## [0.1.x] — predecessor: niagara-deployer
+
+- Series of patches culminating in webhook auto-deploy + AJAX token save. Superseded by 0.2.0.

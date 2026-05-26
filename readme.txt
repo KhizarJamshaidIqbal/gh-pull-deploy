@@ -3,7 +3,7 @@ Tags: deploy, github, webhook, sync, gitops
 Requires at least: 6.5
 Tested up to: 6.9
 Requires PHP: 8.1
-Stable tag: 0.2.1
+Stable tag: 0.3.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -44,6 +44,17 @@ For sites where SSH key auth is blocked at the host level, this plugin avoids ne
 Encrypted in `wp_options` via AES-256-CBC keyed by `wp_salt('auth')`. The salt itself lives in `wp-config.php` so a DB-only attacker cannot decrypt without separately compromising the filesystem.
 
 == Changelog ==
+
+= 0.3.1 =
+* Fixed: the manual "Deploy" button did nothing and redirected to the WordPress "All Settings" (options.php) page. The per-source Deploy/Delete forms were nested inside the settings form, so the browser re-parented the Deploy button and the click posted to options.php instead of admin-post.php. Forms now sit outside the settings form and the buttons reference them via the HTML5 `form` attribute.
+* Added: deploy success/failure (and source add/delete) now show as dismissible admin notices, so failures such as a bad token or private-repo HTTP 404 are visible instead of silent.
+* Fixed: readme Stable tag was stale at 0.2.1.
+* No behavior change to webhook, encryption, or migration.
+
+= 0.3.0 =
+* Admin UI redesigned into a modern GitHub/Vercel-inspired multi-source dashboard: collapsible per-source cards, status badges (Ready / Incomplete / No token), inline path-mappings table, per-source webhook setup with copy buttons, and a sticky save bar.
+* Multi-source support: connect multiple GitHub repos, each with its own branch, token, mappings, and webhook secret. Existing v1 single-source settings auto-migrate to the v2 multi-source structure.
+* (Backfilled -- this release originally shipped without a changelog entry.)
 
 = 0.2.1 =
 * Recent deploys list is now collapsible. Auto-opens when the most-recent deploy failed so failures stay visible.
