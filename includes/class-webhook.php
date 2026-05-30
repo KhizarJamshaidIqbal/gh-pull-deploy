@@ -131,13 +131,16 @@ class GHPullDeploy_Webhook {
 
             $log = (array) get_option(GHPD_LOG_KEY, []);
             $log[] = [
-                'time'      => current_time('mysql'),
-                'success'   => (bool) $result['success'],
-                'message'   => 'webhook: ' . (string) $result['message'],
-                'commit'    => $result['commit_sha'] ?? null,
-                'log'       => $result['log'] ?? [],
-                'source_id' => $source_id,
-                'label'     => (string) ($source['label'] ?? $repo),
+                'time'           => current_time('mysql'),
+                'success'        => (bool) $result['success'],
+                'message'        => 'webhook: ' . (string) $result['message'],
+                'commit'         => $result['commit_sha'] ?? null,
+                'commit_message' => $result['commit_message'] ?? null,
+                'commit_author'  => $result['commit_author'] ?? null,
+                'repo'           => $repo,
+                'log'            => $result['log'] ?? [],
+                'source_id'      => $source_id,
+                'label'          => (string) ($source['label'] ?? $repo),
             ];
             update_option(GHPD_LOG_KEY, array_slice($log, -100), false);
         } catch (Throwable $e) {

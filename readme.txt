@@ -3,7 +3,7 @@ Tags: deploy, github, webhook, sync, gitops
 Requires at least: 6.5
 Tested up to: 6.9
 Requires PHP: 8.1
-Stable tag: 0.3.1
+Stable tag: 0.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -44,6 +44,12 @@ For sites where SSH key auth is blocked at the host level, this plugin avoids ne
 Encrypted in `wp_options` via AES-256-CBC keyed by `wp_salt('auth')`. The salt itself lives in `wp-config.php` so a DB-only attacker cannot decrypt without separately compromising the filesystem.
 
 == Changelog ==
+
+= 0.4.0 =
+* Added: deploys now record and display the real commit they shipped -- short SHA (clickable through to the commit on GitHub), the commit message, and the author -- in the "Recent deploys" table. Previously the Commit column showed "unknown" and the commit message was never captured.
+* The commit metadata is fetched from the GitHub commits API (`GET /repos/{owner}/{repo}/commits/{branch}`) using the same encrypted token as the deploy. It is best-effort: if the API is unreachable or rate-limited the deploy still completes exactly as before and the commit simply shows as unknown. No deploy ever fails because commit labelling failed.
+* Works for both manual (button) and automatic (webhook) deploys, across all sources and branches.
+* The actual download/extract/sync path is unchanged -- this release only adds labelling on top of it.
 
 = 0.3.1 =
 * Fixed: the manual "Deploy" button did nothing and redirected to the WordPress "All Settings" (options.php) page. The per-source Deploy/Delete forms were nested inside the settings form, so the browser re-parented the Deploy button and the click posted to options.php instead of admin-post.php. Forms now sit outside the settings form and the buttons reference them via the HTML5 `form` attribute.

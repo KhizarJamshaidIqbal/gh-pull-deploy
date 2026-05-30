@@ -149,6 +149,8 @@ final class GHPullDeploy_Admin {
         $log[] = [
             'time' => current_time('mysql'), 'success' => (bool) $result['success'],
             'message' => 'manual: ' . (string) $result['message'], 'commit' => $result['commit_sha'] ?? null,
+            'commit_message' => $result['commit_message'] ?? null, 'commit_author' => $result['commit_author'] ?? null,
+            'repo' => (string) ($source['repo'] ?? ''),
             'log' => $result['log'] ?? [], 'source_id' => $source_id, 'label' => (string) ($source['label'] ?? $source['repo']),
         ];
         update_option(GHPD_LOG_KEY, array_slice($log, -100), false);
@@ -370,8 +372,40 @@ final class GHPullDeploy_Admin {
                         <td class="ghpd-mono-cell"><?php echo esc_html($row['time'] ?? ''); ?></td>
                         <td><?php echo esc_html($row['label'] ?? $row['source_id'] ?? '—'); ?></td>
                         <td><span class="ghpd-badge <?php echo $ok ? 'ghpd-badge--ok' : 'ghpd-badge--err'; ?>"><span class="dashicons <?php echo $ok ? 'dashicons-yes' : 'dashicons-no'; ?>"></span> <?php echo $ok ? 'OK' : 'FAIL'; ?></span></td>
-                        <td><span class="ghpd-commit"><?php echo esc_html(substr((string)($row['commit'] ?? ''), 0, 8)); ?></span></td>
-                        <td class="ghpd-msg-cell"><?php echo esc_html((string)($row['message'] ?? '')); ?></td>
+                        <td>
+                            <?php
+                            $sha   = (string) ($row['commit'] ?? '');
+                            $crepo = (string) ($row['repo'] ?? '');
+                            $short = ($sha !== '' && strtolower($sha) !== 'unknown') ? substr($sha, 0, 8) : '';
+                            if ($short !== '' && preg_match('#^[\w.-]+/[\w.-]+$#', $crepo)) {
+                                printf(
+                                    '<a class="ghpd-commit" href="%s" target="_blank" rel="noreferrer" title="%s">%s</a>',
+                                    esc_url('https://github.com/' . $crepo . '/commit/' . $sha),
+                                    esc_attr($sha),
+                                    esc_html($short)
+                                );
+                            } elseif ($short !== '') {
+                                printf('<span class="ghpd-commit" title="%s">%s</span>', esc_attr($sha), esc_html($short));
+                            } else {
+                                echo '<span class="ghpd-commit ghpd-commit--unknown">&mdash;</span>';
+                            }
+                            ?>
+                        </td>
+                        <td class="ghpd-msg-cell">
+                            <?php
+                            $cmsg    = trim((string) ($row['commit_message'] ?? ''));
+                            $cauthor = trim((string) ($row['commit_author'] ?? ''));
+                            if ($cmsg !== '') {
+                                $first = strtok($cmsg, "\n");
+                                echo '<span class="ghpd-commit-msg" title="' . esc_attr($cmsg) . '">' . esc_html($first === false ? '' : $first) . '</span>';
+                                if ($cauthor !== '') {
+                                    echo ' <span class="ghpd-commit-author">&mdash; ' . esc_html($cauthor) . '</span>';
+                                }
+                                echo '<br/>';
+                            }
+                            echo '<span class="ghpd-deploy-result">' . esc_html((string) ($row['message'] ?? '')) . '</span>';
+                            ?>
+                        </td>
                     </tr>
                 <?php endforeach; ?>
                 </tbody>
@@ -516,7 +550,12 @@ details[open]>.ghpd-webhook-summary .ghpd-wh-chevron{transform:rotate(180deg)}
 .ghpd-log-table tbody tr:hover{background:var(--ghpd-surface-alt)}
 .ghpd-mono-cell{font-family:var(--ghpd-font-mono);font-size:11px}
 .ghpd-msg-cell{font-size:11px;color:var(--ghpd-ink-muted)}
-.ghpd-commit{font-family:var(--ghpd-font-mono);font-size:11px;background:var(--ghpd-surface-alt);border:1px solid var(--ghpd-border-muted);border-radius:3px;padding:1px 5px;color:var(--ghpd-ink-muted)}
+.ghpd-commit{font-family:var(--ghpd-font-mono);font-size:11px;background:var(--ghpd-surface-alt);border:1px solid var(--ghpd-border-muted);border-radius:3px;padding:1px 5px;color:var(--ghpd-ink-muted);text-decoration:none;display:inline-block}
+a.ghpd-commit:hover{color:var(--ghpd-blue);border-color:var(--ghpd-blue)}
+.ghpd-commit--unknown{color:var(--ghpd-ink-subtle);background:none;border-color:transparent}
+.ghpd-commit-msg{color:var(--ghpd-ink);font-weight:600}
+.ghpd-commit-author{color:var(--ghpd-ink-subtle);font-size:11px}
+.ghpd-deploy-result{color:var(--ghpd-ink-subtle);font-size:11px}
 </style>
     <?php }
 

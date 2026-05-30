@@ -24,7 +24,8 @@ class GHPullDeploy_Deployer {
      * @param string $branch   Branch name (e.g. "main")
      * @param string $token    GitHub Personal Access Token (plaintext)
      * @param array  $mappings List of {repo_path, wp_path, required}
-     * @return array {success: bool, message: string, log: string[], commit_sha: ?string}
+     * @return array {success: bool, message: string, log: string[], commit_sha: ?string,
+     *                commit_message: ?string, commit_author: ?string, commit_date: ?string, repo: string}
      */
     public function deploy(string $repo, string $branch, string $token, array $mappings): array {
         $this->log = [];
@@ -65,8 +66,18 @@ class GHPullDeploy_Deployer {
             $this->add_log("Temp dir: {$tmp_dir}");
 
             $zip_path = trailingslashit($tmp_dir) . 'source.zip';
-            $commit_sha = $this->download_zipball($repo, $branch, $token, $zip_path);
-            $this->add_log("Downloaded zipball ({$commit_sha})");
+            $header_sha = $this->download_zipball($repo, $branch, $token, $zip_path);
+            $this->add_log("Downloaded zipball ({$header_sha})");
+
+            // Authoritative commit metadata (SHA + message + author) from the GitHub
+            // commits API. Never throws — labelling must never fail a working deploy.
+            $meta = $this->fetch_commit_meta($repo, $branch, $token);
+            $commit_sha = $meta['sha']
+                ?: ($header_sha !== '' && $header_sha !== 'unknown' ? $header_sha : null);
+            if ($commit_sha !== null) {
+                $this->add_log('Commit: ' . substr($commit_sha, 0, 8)
+                    . ($meta['message'] !== null ? ' — ' . self::first_line((string) $meta['message']) : ''));
+            }
 
             $extract_dir = trailingslashit($tmp_dir) . 'extracted';
             if (!wp_mkdir_p($extract_dir)) {
@@ -128,10 +139,14 @@ class GHPullDeploy_Deployer {
             $this->add_log('Cleaned up temp dir');
 
             return [
-                'success'    => true,
-                'message'    => "Deploy complete ({$synced} synced, {$skipped} skipped).",
-                'log'        => $this->log,
-                'commit_sha' => $commit_sha,
+                'success'        => true,
+                'message'        => "Deploy complete ({$synced} synced, {$skipped} skipped).",
+                'log'            => $this->log,
+                'commit_sha'     => $commit_sha,
+                'commit_message' => $meta['message'],
+                'commit_author'  => $meta['author'],
+                'commit_date'    => $meta['date'],
+                'repo'           => $repo,
             ];
 
         } catch (Throwable $e) {
@@ -142,10 +157,14 @@ class GHPullDeploy_Deployer {
             }
 
             return [
-                'success'    => false,
-                'message'    => $e->getMessage(),
-                'log'        => $this->log,
-                'commit_sha' => null,
+                'success'        => false,
+                'message'        => $e->getMessage(),
+                'log'            => $this->log,
+                'commit_sha'     => null,
+                'commit_message' => null,
+                'commit_author'  => null,
+                'commit_date'    => null,
+                'repo'           => $repo,
             ];
         }
     }
@@ -192,6 +211,80 @@ class GHPullDeploy_Deployer {
             return $m[1];
         }
         return 'unknown';
+    }
+
+    /**
+     * Fetch authoritative commit metadata for a ref from the GitHub commits API.
+     *
+     * Used to label deploys with the real commit SHA + message + author, since the
+     * zipball filename only (sometimes) carries a short SHA and never the message.
+     * This is best-effort: any failure returns nulls and is logged, NEVER thrown —
+     * a working deploy must not break just because labelling could not be fetched.
+     *
+     * @return array{sha: ?string, message: ?string, author: ?string, date: ?string}
+     */
+    private function fetch_commit_meta(string $repo, string $branch, string $token): array {
+        $empty = ['sha' => null, 'message' => null, 'author' => null, 'date' => null];
+
+        // $repo and $branch are already validated in deploy(); guard again defensively.
+        if (!preg_match('#^[\w.-]+/[\w.-]+$#', $repo) || !preg_match('#^[\w./-]+$#', $branch)) {
+            return $empty;
+        }
+
+        // Branch chars are restricted to a URL-path-safe set by the regex above,
+        // so it can sit in the path directly (slashes in e.g. "feature/x" are fine).
+        $url = "https://api.github.com/repos/{$repo}/commits/{$branch}";
+
+        $response = wp_remote_get($url, [
+            'headers' => [
+                'Authorization'        => 'Bearer ' . $token,
+                'Accept'               => 'application/vnd.github+json',
+                'User-Agent'           => 'gh-pull-deploy/' . GHPD_VERSION,
+                'X-GitHub-Api-Version' => '2022-11-28',
+            ],
+            'timeout'   => 15,
+            'sslverify' => true,
+        ]);
+
+        if (is_wp_error($response)) {
+            $this->add_log('Commit meta unavailable (request error): ' . $response->get_error_message());
+            return $empty;
+        }
+
+        $code = (int) wp_remote_retrieve_response_code($response);
+        if ($code < 200 || $code >= 300) {
+            $this->add_log("Commit meta unavailable (HTTP {$code})");
+            return $empty;
+        }
+
+        $data = json_decode(wp_remote_retrieve_body($response), true);
+        if (!is_array($data) || empty($data['sha'])) {
+            $this->add_log('Commit meta unavailable (unexpected response shape)');
+            return $empty;
+        }
+
+        $message = trim((string) ($data['commit']['message'] ?? ''));
+        if (strlen($message) > 500) {
+            $message = substr($message, 0, 500) . '…';
+        }
+
+        $author = (string) ($data['commit']['author']['name'] ?? '');
+        if ($author === '') {
+            $author = (string) ($data['author']['login'] ?? '');
+        }
+
+        return [
+            'sha'     => (string) $data['sha'],
+            'message' => $message !== '' ? $message : null,
+            'author'  => $author !== '' ? $author : null,
+            'date'    => (string) ($data['commit']['author']['date'] ?? '') ?: null,
+        ];
+    }
+
+    /** First line of a (possibly multi-line) commit message, trimmed. */
+    private static function first_line(string $text): string {
+        $line = strtok($text, "\n");
+        return $line === false ? '' : trim($line);
     }
 
     private function find_single_subdir(string $dir): ?string {

@@ -7,6 +7,28 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ---
 
+## [0.4.0] — 2026-05-30
+
+### Added
+
+- **Real commit identity on every deploy.** The "Recent deploys" table now shows the commit each deploy shipped: the short SHA (linked to the commit page on GitHub), the commit message, and the author. Previously the Commit column read `unknown` and the commit message was never captured at all.
+- Commit metadata is read from the GitHub commits API (`GET /repos/{owner}/{repo}/commits/{branch}`) using the same encrypted token as the deploy. It works for **both** manual (button) and automatic (webhook) deploys, across all sources and branches.
+
+### Why "unknown" happened before
+
+The previous code tried to recover the commit SHA by parsing the `Content-Disposition` filename of the streamed zipball download. With `stream => true` plus the `api.github.com → codeload.github.com` redirect, that header is not reliably exposed on every host, so the SHA fell back to `unknown` — and the zipball filename never contains the commit *message*, so the message could not be shown by that approach at all.
+
+### Changed
+
+- `GHPullDeploy_Deployer::deploy()` now returns `commit_message`, `commit_author`, `commit_date`, and `repo` alongside `commit_sha`. The new `fetch_commit_meta()` helper performs the API lookup.
+- The manual (`GHPullDeploy_Admin::handle_deploy()`) and webhook (`GHPullDeploy_Webhook::run_async_deploy()`) log writers persist the new fields; `render_log()` renders the linked SHA + message + author. Old log rows without these fields degrade gracefully.
+
+### Safety
+
+- Commit-metadata fetch is **best-effort and never throws**: on request error, non-2xx, rate-limit, or unexpected payload it logs a note and the deploy proceeds and is recorded exactly as before, with the commit shown as `unknown`. The download/extract/sync path is untouched — no behavior change to what gets deployed, to the webhook receiver, to token encryption, or to migration.
+
+---
+
 ## [0.3.1] — 2026-05-26
 
 ### Fixed
