@@ -3,7 +3,7 @@ Tags: deploy, github, webhook, sync, gitops
 Requires at least: 6.5
 Tested up to: 6.9
 Requires PHP: 8.1
-Stable tag: 0.4.0
+Stable tag: 0.5.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -44,6 +44,11 @@ For sites where SSH key auth is blocked at the host level, this plugin avoids ne
 Encrypted in `wp_options` via AES-256-CBC keyed by `wp_salt('auth')`. The salt itself lives in `wp-config.php` so a DB-only attacker cannot decrypt without separately compromising the filesystem.
 
 == Changelog ==
+
+= 0.5.0 =
+* Added: "Redeploy" button on every row of the "Recent deploys" log. Click it to deploy that exact commit's code to the live site again -- a one-click rollback to a previous version, or roll-forward to a newer one.
+* Rollback is non-destructive: it only pulls the chosen commit into wp-content. The GitHub repository and its branch are never changed, and you can deploy the latest again at any time. A confirmation dialog guards each redeploy.
+* Only rows with a known commit SHA (0.4.0+ deploys) show the button. The normal "Deploy latest" button and the webhook auto-deploy are unchanged.
 
 = 0.4.0 =
 * Added: deploys now record and display the real commit they shipped -- short SHA (clickable through to the commit on GitHub), the commit message, and the author -- in the "Recent deploys" table. Previously the Commit column showed "unknown" and the commit message was never captured.

@@ -18,6 +18,7 @@ final class GHPullDeploy_Admin {
         add_action('admin_menu', [$this, 'register_menu']);
         add_action('admin_init', [$this, 'register_settings']);
         add_action('admin_post_ghpd_deploy',       [$this, 'handle_deploy']);
+        add_action('admin_post_ghpd_redeploy',     [$this, 'handle_redeploy']);
         add_action('admin_post_ghpd_add_source',   [$this, 'handle_add_source']);
         add_action('admin_post_ghpd_delete_source', [$this, 'handle_delete_source']);
     }
@@ -154,6 +155,57 @@ final class GHPullDeploy_Admin {
             'log' => $result['log'] ?? [], 'source_id' => $source_id, 'label' => (string) ($source['label'] ?? $source['repo']),
         ];
         update_option(GHPD_LOG_KEY, array_slice($log, -100), false);
+        wp_safe_redirect(add_query_arg(['page' => 'gh-pull-deploy', 'deploy_success' => $result['success'] ? '1' : '0'], admin_url('tools.php')));
+        exit;
+    }
+
+    /**
+     * Redeploy a specific past commit (rollback / roll-forward).
+     *
+     * Pulls that exact commit's code into wp-content. Non-destructive to GitHub —
+     * the repo and its branch are untouched; this only changes what is live, and is
+     * fully reversible by deploying the branch HEAD again. Separate from handle_deploy()
+     * so the normal "deploy latest" path is unaffected.
+     */
+    public function handle_redeploy(): void {
+        if (!current_user_can('manage_options')) wp_die('Unauthorized');
+        check_admin_referer('ghpd_redeploy');
+
+        $source_id = sanitize_text_field($_POST['source_id'] ?? '');
+        $commit    = strtolower(trim((string) ($_POST['commit'] ?? '')));
+
+        if (!preg_match('#^[0-9a-f]{7,40}$#', $commit)) {
+            wp_safe_redirect(add_query_arg(['page' => 'gh-pull-deploy', 'deploy_error' => 'bad_commit'], admin_url('tools.php')));
+            exit;
+        }
+
+        $source = $this->find_source($source_id);
+        if (!$source) {
+            wp_safe_redirect(add_query_arg(['page' => 'gh-pull-deploy', 'deploy_error' => 'source_not_found'], admin_url('tools.php')));
+            exit;
+        }
+
+        $token    = $this->decrypt((string) ($source['token'] ?? ''));
+        $mappings = (array) ($source['mappings'] ?? []);
+        if (empty($token) || empty($source['repo']) || empty($mappings)) {
+            wp_safe_redirect(add_query_arg(['page' => 'gh-pull-deploy', 'deploy_error' => 'incomplete_config'], admin_url('tools.php')));
+            exit;
+        }
+
+        $deployer = new GHPullDeploy_Deployer();
+        $result   = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings, $commit);
+
+        $log = (array) get_option(GHPD_LOG_KEY, []);
+        $log[] = [
+            'time' => current_time('mysql'), 'success' => (bool) $result['success'],
+            'message' => 'redeploy ' . substr($commit, 0, 8) . ': ' . (string) $result['message'],
+            'commit' => $result['commit_sha'] ?? $commit,
+            'commit_message' => $result['commit_message'] ?? null, 'commit_author' => $result['commit_author'] ?? null,
+            'repo' => (string) ($source['repo'] ?? ''),
+            'log' => $result['log'] ?? [], 'source_id' => $source_id, 'label' => (string) ($source['label'] ?? $source['repo']),
+        ];
+        update_option(GHPD_LOG_KEY, array_slice($log, -100), false);
+
         wp_safe_redirect(add_query_arg(['page' => 'gh-pull-deploy', 'deploy_success' => $result['success'] ? '1' : '0'], admin_url('tools.php')));
         exit;
     }
@@ -365,6 +417,7 @@ final class GHPullDeploy_Admin {
                     <th style="width:70px;"><?php esc_html_e('Status', 'gh-pull-deploy'); ?></th>
                     <th style="width:90px;"><?php esc_html_e('Commit', 'gh-pull-deploy'); ?></th>
                     <th><?php esc_html_e('Message', 'gh-pull-deploy'); ?></th>
+                    <th style="width:90px;"><?php esc_html_e('Action', 'gh-pull-deploy'); ?></th>
                 </tr></thead>
                 <tbody>
                 <?php foreach (array_slice(array_reverse($log), 0, 30) as $row) : $ok = !empty($row['success']); ?>
@@ -406,6 +459,23 @@ final class GHPullDeploy_Admin {
                             echo '<span class="ghpd-deploy-result">' . esc_html((string) ($row['message'] ?? '')) . '</span>';
                             ?>
                         </td>
+                        <td>
+                            <?php
+                            $is_hex_sha = (bool) preg_match('#^[0-9a-f]{7,40}$#', strtolower($sha));
+                            $rsid       = (string) ($row['source_id'] ?? '');
+                            if ($is_hex_sha && $rsid !== '') :
+                            ?>
+                            <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" class="ghpd-redeploy-form" data-sha="<?php echo esc_attr($short); ?>">
+                                <input type="hidden" name="action" value="ghpd_redeploy"/>
+                                <input type="hidden" name="source_id" value="<?php echo esc_attr($rsid); ?>"/>
+                                <input type="hidden" name="commit" value="<?php echo esc_attr(strtolower($sha)); ?>"/>
+                                <?php wp_nonce_field('ghpd_redeploy'); ?>
+                                <button type="submit" class="ghpd-btn-redeploy" title="<?php esc_attr_e('Deploy this commit to live (rollback / redeploy). GitHub is not changed.', 'gh-pull-deploy'); ?>"><span class="dashicons dashicons-backup"></span> <?php esc_html_e('Redeploy', 'gh-pull-deploy'); ?></button>
+                            </form>
+                            <?php else : ?>
+                            <span class="ghpd-redeploy-na">&mdash;</span>
+                            <?php endif; ?>
+                        </td>
                     </tr>
                 <?php endforeach; ?>
                 </tbody>
@@ -429,6 +499,7 @@ final class GHPullDeploy_Admin {
             $map  = [
                 'source_not_found'  => __('Source not found.', 'gh-pull-deploy'),
                 'incomplete_config' => __('Set repo, token, and at least one mapping before deploying.', 'gh-pull-deploy'),
+                'bad_commit'        => __('Invalid commit SHA for redeploy.', 'gh-pull-deploy'),
             ];
             echo '<div class="notice notice-error is-dismissible"><p><strong>' . esc_html__('Cannot deploy:', 'gh-pull-deploy') . '</strong> ' . esc_html($map[$code] ?? $code) . '</p></div>';
         }
@@ -556,6 +627,12 @@ a.ghpd-commit:hover{color:var(--ghpd-blue);border-color:var(--ghpd-blue)}
 .ghpd-commit-msg{color:var(--ghpd-ink);font-weight:600}
 .ghpd-commit-author{color:var(--ghpd-ink-subtle);font-size:11px}
 .ghpd-deploy-result{color:var(--ghpd-ink-subtle);font-size:11px}
+.ghpd-redeploy-form{margin:0}
+.ghpd-btn-redeploy{display:inline-flex;align-items:center;gap:4px;background:var(--ghpd-surface);border:1px solid var(--ghpd-border);border-radius:var(--ghpd-radius);padding:4px 10px;font-size:11px;font-weight:600;color:var(--ghpd-ink-muted);cursor:pointer;transition:all var(--ghpd-tr);white-space:nowrap}
+.ghpd-btn-redeploy:hover{border-color:var(--ghpd-blue);color:var(--ghpd-blue);background:rgba(9,105,218,.04)}
+.ghpd-btn-redeploy .dashicons{font-size:13px;width:13px;height:13px}
+.ghpd-btn-redeploy.deploying .dashicons{animation:ghpd-spin .8s linear infinite}
+.ghpd-redeploy-na{color:var(--ghpd-ink-subtle)}
 </style>
     <?php }
 
@@ -584,6 +661,11 @@ a.ghpd-commit:hover{color:var(--ghpd-blue);border-color:var(--ghpd-blue)}
     });});
     document.querySelectorAll('.ghpd-deploy-form').forEach(function(f){f.addEventListener('submit',function(){var b=document.querySelector('.ghpd-btn-deploy[form="'+f.id+'"]');if(b)b.classList.add('deploying');});});
     document.querySelectorAll('.ghpd-delete-form').forEach(function(f){f.addEventListener('submit',function(e){if(!window.confirm('Delete this source? Cannot be undone.'))e.preventDefault();});});
+    document.querySelectorAll('.ghpd-redeploy-form').forEach(function(f){f.addEventListener('submit',function(e){
+        var sha=f.dataset.sha||'this commit';
+        if(!window.confirm('Deploy commit '+sha+' to the live site?\n\nThis overwrites the current files for this source’s mapped paths with that commit’s version. GitHub is not changed, and you can deploy the latest again anytime.')){e.preventDefault();return;}
+        var b=f.querySelector('.ghpd-btn-redeploy');if(b)b.classList.add('deploying');
+    });});
 })();
 </script>
     <?php }

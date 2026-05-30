@@ -3,7 +3,7 @@
  * Plugin Name:       GH Pull Deploy
  * Plugin URI:        https://github.com/KhizarJamshaidIqbal/niagara-blog-custom
  * Description:       Pulls one or more GitHub repositories on push (via webhook) or on demand, and syncs configurable folder mappings into wp-content. Generic — works for any WP site that wants GitOps-style auto-deploy.
- * Version:           0.4.0
+ * Version:           0.5.0
  * Requires at least: 6.5
  * Requires PHP:      8.1
  * Author:            Dreamland Adventure Tourism
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('GHPD_VERSION', '0.4.0');
+define('GHPD_VERSION', '0.5.0');
 define('GHPD_FILE', __FILE__);
 define('GHPD_DIR', plugin_dir_path(__FILE__));
 define('GHPD_URL', plugin_dir_url(__FILE__));

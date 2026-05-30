@@ -7,6 +7,22 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ---
 
+## [0.5.0] — 2026-05-30
+
+### Added
+
+- **Redeploy / rollback to any past commit.** Every row in the "Recent deploys" log now has a **Redeploy** button that deploys that exact commit's code to the live site again. This is a one-click rollback to a previous version (or roll-forward to a newer one) — the time-machine behaviour familiar from tools like Lovable.
+
+### How it works / safety
+
+- `GHPullDeploy_Deployer::deploy()` gained an optional `$ref` parameter (a commit SHA). When empty (the default, and what every existing caller passes) behaviour is **identical to before** — the branch HEAD is deployed. When a SHA is supplied, that commit's zipball + commit metadata are used instead. SHA is validated as `^[0-9a-f]{7,40}$`.
+- A new, separate admin action `ghpd_redeploy` (handler `GHPullDeploy_Admin::handle_redeploy()`) drives the button — the existing `ghpd_deploy` "deploy latest" path is untouched.
+- **Non-destructive to GitHub:** redeploy only pulls the chosen commit into `wp-content`. The repository and its branch are never modified; the action is fully reversible by deploying the branch HEAD again.
+- A JavaScript confirmation dialog guards every redeploy. Only rows carrying a valid commit SHA (0.4.0+ deploys) show the button.
+- The webhook auto-deploy path is **not touched** by this release.
+
+---
+
 ## [0.4.0] — 2026-05-30
 
 ### Added

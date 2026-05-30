@@ -24,10 +24,12 @@ class GHPullDeploy_Deployer {
      * @param string $branch   Branch name (e.g. "main")
      * @param string $token    GitHub Personal Access Token (plaintext)
      * @param array  $mappings List of {repo_path, wp_path, required}
+     * @param string $ref      Optional specific commit SHA to deploy (rollback / redeploy).
+     *                         Empty string = deploy the branch HEAD (default, unchanged behaviour).
      * @return array {success: bool, message: string, log: string[], commit_sha: ?string,
      *                commit_message: ?string, commit_author: ?string, commit_date: ?string, repo: string}
      */
-    public function deploy(string $repo, string $branch, string $token, array $mappings): array {
+    public function deploy(string $repo, string $branch, string $token, array $mappings, string $ref = ''): array {
         $this->log = [];
         $tmp_dir = null;
 
@@ -38,6 +40,13 @@ class GHPullDeploy_Deployer {
             if (!preg_match('#^[\w./-]+$#', $branch)) {
                 throw new Exception('Branch name has invalid characters.');
             }
+            $ref = trim($ref);
+            if ($ref !== '' && !preg_match('#^[0-9a-f]{7,40}$#', $ref)) {
+                throw new Exception('Commit ref must be a 7–40 character hex SHA.');
+            }
+            // Target ref: a specific commit SHA when redeploying/rolling back, else the
+            // branch HEAD (unchanged default). Both are valid GitHub zipball/commit refs.
+            $target = $ref !== '' ? $ref : $branch;
             $token = trim($token, " \t\n\r\0\x0B\"'`");
             if (empty($token) || !preg_match('#^(ghp_|github_pat_|gho_)[A-Za-z0-9_]{20,255}$#', $token)) {
                 throw new Exception('GitHub token looks malformed (must start with ghp_, github_pat_, or gho_).');
@@ -46,7 +55,7 @@ class GHPullDeploy_Deployer {
                 throw new Exception('No mappings configured. Add at least one repo_path → wp_path pair in settings.');
             }
 
-            $this->add_log("Starting deploy: {$repo} branch {$branch}");
+            $this->add_log("Starting deploy: {$repo} " . ($ref !== '' ? "commit {$ref}" : "branch {$branch}"));
             $this->add_log("Mappings: " . count($mappings));
 
             if (!function_exists('WP_Filesystem')) {
@@ -66,12 +75,12 @@ class GHPullDeploy_Deployer {
             $this->add_log("Temp dir: {$tmp_dir}");
 
             $zip_path = trailingslashit($tmp_dir) . 'source.zip';
-            $header_sha = $this->download_zipball($repo, $branch, $token, $zip_path);
+            $header_sha = $this->download_zipball($repo, $target, $token, $zip_path);
             $this->add_log("Downloaded zipball ({$header_sha})");
 
             // Authoritative commit metadata (SHA + message + author) from the GitHub
             // commits API. Never throws — labelling must never fail a working deploy.
-            $meta = $this->fetch_commit_meta($repo, $branch, $token);
+            $meta = $this->fetch_commit_meta($repo, $target, $token);
             $commit_sha = $meta['sha']
                 ?: ($header_sha !== '' && $header_sha !== 'unknown' ? $header_sha : null);
             if ($commit_sha !== null) {
