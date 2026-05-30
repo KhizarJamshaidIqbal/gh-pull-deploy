@@ -296,6 +296,66 @@ class GHPullDeploy_Deployer {
         return $line === false ? '' : trim($line);
     }
 
+    /**
+     * List recent commits on a ref from the GitHub commits API (read-only).
+     *
+     * Powers the "Browse commits" picker so an operator can deploy any commit,
+     * including ones that were never auto-deployed. Best-effort: returns [] on
+     * any failure. Performs NO writes and NO deploy — purely informational.
+     *
+     * @return array<int, array{sha:string, short:string, message:string, author:string, date:string}>
+     */
+    public function list_commits(string $repo, string $branch, string $token, int $count = 20): array {
+        if (!preg_match('#^[\w.-]+/[\w.-]+$#', $repo) || !preg_match('#^[\w./-]+$#', $branch)) {
+            return [];
+        }
+        $count = max(1, min(50, $count));
+        $url   = "https://api.github.com/repos/{$repo}/commits?sha=" . rawurlencode($branch) . "&per_page={$count}";
+
+        $response = wp_remote_get($url, [
+            'headers' => [
+                'Authorization'        => 'Bearer ' . $token,
+                'Accept'               => 'application/vnd.github+json',
+                'User-Agent'           => 'gh-pull-deploy/' . GHPD_VERSION,
+                'X-GitHub-Api-Version' => '2022-11-28',
+            ],
+            'timeout'   => 15,
+            'sslverify' => true,
+        ]);
+
+        if (is_wp_error($response)) {
+            return [];
+        }
+        $code = (int) wp_remote_retrieve_response_code($response);
+        if ($code < 200 || $code >= 300) {
+            return [];
+        }
+        $data = json_decode(wp_remote_retrieve_body($response), true);
+        if (!is_array($data)) {
+            return [];
+        }
+
+        $out = [];
+        foreach ($data as $c) {
+            if (!is_array($c) || empty($c['sha'])) {
+                continue;
+            }
+            $sha    = (string) $c['sha'];
+            $author = (string) ($c['commit']['author']['name'] ?? '');
+            if ($author === '') {
+                $author = (string) ($c['author']['login'] ?? '');
+            }
+            $out[] = [
+                'sha'     => $sha,
+                'short'   => substr($sha, 0, 8),
+                'message' => self::first_line((string) ($c['commit']['message'] ?? '')),
+                'author'  => $author,
+                'date'    => (string) ($c['commit']['author']['date'] ?? ''),
+            ];
+        }
+        return $out;
+    }
+
     private function find_single_subdir(string $dir): ?string {
         $found = null;
         foreach ((array) glob(trailingslashit($dir) . '*', GLOB_ONLYDIR) as $candidate) {

@@ -7,6 +7,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ---
 
+## [0.6.0] — 2026-05-30
+
+### Added
+
+- **"Browse commits" picker.** Each ready source now has a collapsible *Browse commits* panel that lists the most recent commits on its branch — fetched live from GitHub, including commits that were never auto-deployed — each with a one-click **Deploy** button. This complements 0.5.0's per-log-row rollback by letting you reach any commit, not just previously-deployed ones.
+
+### How it works / safety
+
+- A new read-only, nonce-protected admin-ajax endpoint `ghpd_list_commits` (handler `GHPullDeploy_Admin::handle_list_commits()`) returns the commit list; `GHPullDeploy_Deployer::list_commits()` performs the `GET /repos/{owner}/{repo}/commits?sha={branch}` lookup. Best-effort — returns an empty list (and a friendly notice) on any failure.
+- The list **lazy-loads** only when the panel is opened (no extra GitHub calls on normal page loads).
+- Deploying from the picker reuses the **same** `ghpd_redeploy` action from 0.5.0: a shared hidden form (outside the settings form, so no nested-form issue) is filled via JavaScript and submitted, with the same confirmation dialog and server-side `^[0-9a-f]{7,40}$` SHA validation. Commit rows are built with `textContent` (no HTML injection from commit messages).
+- **No writes to GitHub. Webhook auto-deploy path untouched.**
+
+---
+
 ## [0.5.0] — 2026-05-30
 
 ### Added

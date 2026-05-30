@@ -3,7 +3,7 @@ Tags: deploy, github, webhook, sync, gitops
 Requires at least: 6.5
 Tested up to: 6.9
 Requires PHP: 8.1
-Stable tag: 0.5.0
+Stable tag: 0.6.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -44,6 +44,11 @@ For sites where SSH key auth is blocked at the host level, this plugin avoids ne
 Encrypted in `wp_options` via AES-256-CBC keyed by `wp_salt('auth')`. The salt itself lives in `wp-config.php` so a DB-only attacker cannot decrypt without separately compromising the filesystem.
 
 == Changelog ==
+
+= 0.6.0 =
+* Added: "Browse commits" panel on each ready source. It lists the most recent commits on the source's branch (fetched live from GitHub, including commits that were never auto-deployed) and lets you deploy any of them to the live site with one click.
+* The list loads on demand (only when you open the panel) and the deploy reuses the same safe, confirmed, non-destructive redeploy path added in 0.5.0. GitHub is never modified.
+* Read-only fetch via a nonce-protected admin-ajax endpoint; the webhook auto-deploy path remains untouched.
 
 = 0.5.0 =
 * Added: "Redeploy" button on every row of the "Recent deploys" log. Click it to deploy that exact commit's code to the live site again -- a one-click rollback to a previous version, or roll-forward to a newer one.

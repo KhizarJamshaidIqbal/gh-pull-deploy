@@ -21,6 +21,7 @@ final class GHPullDeploy_Admin {
         add_action('admin_post_ghpd_redeploy',     [$this, 'handle_redeploy']);
         add_action('admin_post_ghpd_add_source',   [$this, 'handle_add_source']);
         add_action('admin_post_ghpd_delete_source', [$this, 'handle_delete_source']);
+        add_action('wp_ajax_ghpd_list_commits',    [$this, 'handle_list_commits']);
     }
 
     public function register_menu(): void {
@@ -210,6 +211,39 @@ final class GHPullDeploy_Admin {
         exit;
     }
 
+    /**
+     * AJAX: list recent commits for a source so the "Browse commits" picker can
+     * show them. Read-only — fetches from GitHub and returns JSON; performs no
+     * deploy and no writes. The actual deploy still goes through ghpd_redeploy.
+     */
+    public function handle_list_commits(): void {
+        if (!current_user_can('manage_options')) {
+            wp_send_json_error(['message' => 'Unauthorized'], 403);
+        }
+        check_ajax_referer('ghpd_list_commits', 'nonce');
+
+        $source_id = sanitize_text_field($_REQUEST['source_id'] ?? '');
+        $source    = $this->find_source($source_id);
+        if (!$source) {
+            wp_send_json_error(['message' => __('Source not found.', 'gh-pull-deploy')], 404);
+        }
+
+        $token  = $this->decrypt((string) ($source['token'] ?? ''));
+        $repo   = (string) ($source['repo'] ?? '');
+        $branch = (string) ($source['branch'] ?? 'main');
+        if ($token === '' || $repo === '') {
+            wp_send_json_error(['message' => __('Source is missing a repo or token.', 'gh-pull-deploy')], 400);
+        }
+
+        $deployer = new GHPullDeploy_Deployer();
+        $commits  = $deployer->list_commits($repo, $branch, $token, 20);
+        if (empty($commits)) {
+            wp_send_json_error(['message' => __('Could not fetch commits (check token access, repo, or rate limit).', 'gh-pull-deploy')], 502);
+        }
+
+        wp_send_json_success(['repo' => $repo, 'branch' => $branch, 'commits' => $commits]);
+    }
+
     /* ═══════════════════ Render ═══════════════════ */
 
     public function render_page(): void {
@@ -337,6 +371,16 @@ final class GHPullDeploy_Admin {
                             <p class="ghpd-webhook-hint"><code>application/json</code> &mdash; Just the push event &mdash; <a href="https://github.com/<?php echo esc_attr($source['repo'] ?: 'OWNER/REPO'); ?>/settings/hooks/new" target="_blank" rel="noreferrer"><?php esc_html_e('Open GitHub', 'gh-pull-deploy'); ?> <span class="dashicons dashicons-external"></span></a></p>
                         </div>
                     </details>
+
+                    <?php if ($is_ready) : ?>
+                    <details class="ghpd-commits-panel" data-source="<?php echo $sid; ?>">
+                        <summary class="ghpd-webhook-summary"><span class="dashicons dashicons-backup"></span> <?php esc_html_e('Browse commits', 'gh-pull-deploy'); ?> <span class="dashicons dashicons-arrow-down-alt2 ghpd-wh-chevron"></span></summary>
+                        <div class="ghpd-commits-body">
+                            <p class="ghpd-commits-hint"><?php esc_html_e('Pick any recent commit and deploy it to the live site. GitHub is not changed — this only sets which version is live.', 'gh-pull-deploy'); ?></p>
+                            <div class="ghpd-commits-list" data-loaded="0"></div>
+                        </div>
+                    </details>
+                    <?php endif; ?>
                 </div>
 
                 <div class="ghpd-card-footer">
@@ -377,6 +421,15 @@ final class GHPullDeploy_Admin {
             </form>
             <?php endif;
         endforeach; ?>
+
+        <?php // Shared redeploy form (outside the settings form). The "Browse commits"
+              // picker fills source_id + commit via JS, then submits this. ?>
+        <form id="ghpd-redeploy-shared" method="post" action="<?php echo $admin_post; ?>" style="display:none;">
+            <input type="hidden" name="action" value="ghpd_redeploy"/>
+            <input type="hidden" name="source_id" value=""/>
+            <input type="hidden" name="commit" value=""/>
+            <?php wp_nonce_field('ghpd_redeploy'); ?>
+        </form>
         <?php endif; ?>
 
         <div class="ghpd-add-source-bar">
@@ -633,12 +686,72 @@ a.ghpd-commit:hover{color:var(--ghpd-blue);border-color:var(--ghpd-blue)}
 .ghpd-btn-redeploy .dashicons{font-size:13px;width:13px;height:13px}
 .ghpd-btn-redeploy.deploying .dashicons{animation:ghpd-spin .8s linear infinite}
 .ghpd-redeploy-na{color:var(--ghpd-ink-subtle)}
+.ghpd-commits-panel{margin-top:12px;border:1px solid var(--ghpd-border-muted);border-radius:var(--ghpd-radius);overflow:hidden}
+.ghpd-commits-body{padding:12px 14px}
+.ghpd-commits-hint{font-size:11px;color:var(--ghpd-ink-subtle);margin:0 0 8px}
+.ghpd-commits-err{color:var(--ghpd-err)}
+.ghpd-commit-row{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--ghpd-border-muted)}
+.ghpd-commit-row:last-child{border-bottom:none}
+.ghpd-commit-info{flex:1;min-width:0}
+.ghpd-commit-row .ghpd-commit-msg{font-size:12px;font-weight:600;color:var(--ghpd-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ghpd-commit-meta{font-size:11px;color:var(--ghpd-ink-subtle)}
 </style>
     <?php }
 
     private function render_scripts(): void { ?>
 <script>
 (function(){
+    var GHPD_LIST_NONCE = <?php echo wp_json_encode(wp_create_nonce('ghpd_list_commits')); ?>;
+    var GHPD_AJAX       = <?php echo wp_json_encode(admin_url('admin-ajax.php')); ?>;
+
+    // ---- Browse commits picker (Phase 2): lazy-load on open, deploy via shared form ----
+    function ghpdDeployCommit(sourceId, sha){
+        var f=document.getElementById('ghpd-redeploy-shared');
+        if(!f||!/^[0-9a-f]{7,40}$/.test(sha))return;
+        if(!window.confirm('Deploy commit '+sha.substring(0,8)+' to the live site?\n\nThis overwrites the current files for this source’s mapped paths with that commit’s version. GitHub is not changed, and you can deploy the latest again anytime.'))return;
+        f.querySelector('input[name="source_id"]').value=sourceId;
+        f.querySelector('input[name="commit"]').value=sha;
+        f.submit();
+    }
+    function ghpdHint(text,cls){var p=document.createElement('p');p.className='ghpd-commits-hint'+(cls?' '+cls:'');p.textContent=text;return p;}
+    function ghpdRenderCommits(listEl, sourceId, commits){
+        listEl.textContent='';
+        if(!commits||!commits.length){listEl.appendChild(ghpdHint('No commits found.'));return;}
+        commits.forEach(function(c){
+            var row=document.createElement('div');row.className='ghpd-commit-row';
+            var sha=document.createElement('span');sha.className='ghpd-commit';sha.textContent=c.short||'';sha.title=c.sha||'';
+            var info=document.createElement('div');info.className='ghpd-commit-info';
+            var msg=document.createElement('div');msg.className='ghpd-commit-msg';msg.textContent=c.message||'(no message)';
+            var meta=document.createElement('div');meta.className='ghpd-commit-meta';
+            meta.textContent=(c.author||'')+(c.date?(' · '+String(c.date).substring(0,10)):'');
+            info.appendChild(msg);info.appendChild(meta);
+            var btn=document.createElement('button');btn.type='button';btn.className='ghpd-btn-redeploy';
+            var ic=document.createElement('span');ic.className='dashicons dashicons-backup';
+            btn.appendChild(ic);btn.appendChild(document.createTextNode(' Deploy'));
+            (function(s){btn.addEventListener('click',function(){ghpdDeployCommit(sourceId,s);});})(String(c.sha||''));
+            row.appendChild(sha);row.appendChild(info);row.appendChild(btn);
+            listEl.appendChild(row);
+        });
+    }
+    function ghpdLoadCommits(panel){
+        var sourceId=panel.dataset.source;
+        var listEl=panel.querySelector('.ghpd-commits-list');
+        if(!listEl||listEl.dataset.loaded==='1'||listEl.dataset.loaded==='loading')return;
+        listEl.dataset.loaded='loading';
+        listEl.textContent='';listEl.appendChild(ghpdHint('Loading commits…'));
+        var body='action=ghpd_list_commits&nonce='+encodeURIComponent(GHPD_LIST_NONCE)+'&source_id='+encodeURIComponent(sourceId);
+        fetch(GHPD_AJAX,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
+            .then(function(r){return r.json();})
+            .then(function(d){
+                if(d&&d.success&&d.data&&d.data.commits){listEl.dataset.loaded='1';ghpdRenderCommits(listEl,sourceId,d.data.commits);}
+                else{listEl.dataset.loaded='0';listEl.textContent='';listEl.appendChild(ghpdHint((d&&d.data&&d.data.message)?d.data.message:'Could not load commits.','ghpd-commits-err'));}
+            })
+            .catch(function(err){listEl.dataset.loaded='0';listEl.textContent='';listEl.appendChild(ghpdHint('Network error: '+err.message,'ghpd-commits-err'));});
+    }
+    document.querySelectorAll('.ghpd-commits-panel').forEach(function(panel){
+        panel.addEventListener('toggle',function(){if(panel.open)ghpdLoadCommits(panel);});
+    });
+
     function mkInput(type,name,val,ph,css){var e=document.createElement('input');e.type=type;e.name=name;e.value=val||'';if(ph)e.placeholder=ph;if(css)e.style.cssText=css;return e;}
     function mkTrash(){var b=document.createElement('button');b.type='button';b.className='ghpd-btn-remove ghpd-remove-row';b.title='Remove';var i=document.createElement('span');i.className='dashicons dashicons-trash';b.appendChild(i);b.addEventListener('click',function(){b.closest('tr').remove();});return b;}
     document.querySelectorAll('.ghpd-remove-row').forEach(function(b){b.addEventListener('click',function(){b.closest('tr').remove();});});
