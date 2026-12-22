@@ -182,7 +182,7 @@ function wp_mkdir_p($target) {
     return $forced ?? (is_dir($target) || @mkdir($target, 0755, true));
 }
 
-function wp_opcache_invalidate_directory($dir) { $GLOBALS['ghpd_test']['forgotten'][] = $dir; }
+function wp_opcache_invalidate($file, $force = false) { $GLOBALS['ghpd_test']['forgotten'][] = $file; return true; }
 
 function trailingslashit($value) { return untrailingslashit($value) . '/'; }
 function untrailingslashit($value) { return rtrim($value, '/\\'); }

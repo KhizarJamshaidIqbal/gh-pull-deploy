@@ -142,8 +142,64 @@ final class FailureTest extends GHPD_Deploy_Test_Case {
 
         self::assertFalse($result['success']);
         self::assertStringContainsString('is a link', $result['message']);
-        self::assertTrue(is_link(self::LIVE));
         self::assertSame(self::sorted(self::plugin('1.0')), self::snapshot($target));
+        self::assert_live('1.0');
+    }
+
+    /** A running request does "mkdir -p" in the plugin folder at the wrong moment. */
+    public function test_a_folder_made_in_the_live_place_between_the_renames_does_not_lose_the_plugin(): void {
+        $GLOBALS['wp_filesystem']->before = static function (string $did, string ...$paths): ?bool {
+            if ($did === 'moved' && str_contains($paths[1], '/old-')) {
+                mkdir(self::LIVE . '/cache', 0755, true);
+            }
+            return null;
+        };
+
+        $result = self::deploy();
+
+        self::assert_refused($result, 'The live folder was not changed');
+        self::assertCount(1, self::work('aside'));
+
+        $GLOBALS['wp_filesystem']->before = null;
+        self::assertTrue(self::deploy()['success']);
+        self::assert_live('2.0');
+        self::assertSame([], self::work('aside'));
+    }
+
+    public function test_the_only_former_copy_survives_a_later_deploy_that_fails(): void {
+        self::put(self::WORK . '/old-20260101000000-0123abcd', self::plugin('1.0'));
+        file_put_contents(GHPD_TEST_ROOT . '/github.zip', str_repeat('x', 5000));
+
+        self::assertFalse(self::deploy()['success']);
+
+        self::assertSame(['old-20260101000000-0123abcd'], self::work('old'));
+    }
+
+    public function test_a_lost_folder_stays_watched_when_the_next_deploy_fails_too(): void {
+        $GLOBALS['wp_filesystem']->before = static fn(string $did, string ...$paths): ?bool
+            => $did === 'move' && $paths[0] !== self::LIVE ? false : null;
+        self::deploy();
+        self::assertDirectoryDoesNotExist(self::LIVE);
+        file_put_contents(GHPD_TEST_ROOT . '/github.zip', str_repeat('x', 5000));
+
+        self::assertFalse(self::deploy()['success']);
+        self::assertSame(['plugins/store'], array_values(array_unique(self::watched())));
+
+        $GLOBALS['wp_filesystem']->before = null;
+        self::page_request();
+        self::assert_live('1.0');
+        self::assertSame([], get_option(GHPD_SWAP_KEY));
+    }
+
+    public function test_a_rename_that_reports_a_failure_although_it_was_done(): void {
+        self::make_fail('move', 0, null, static function (string $from, string $to): bool {
+            rename($from, $to);
+            return false;
+        });
+
+        self::assertTrue(self::deploy()['success']);
+        self::assert_live('2.0');
+        self::assert_no_leftovers();
     }
 
     public function test_when_nothing_can_be_put_back_the_next_page_request_repairs_it(): void {
@@ -157,10 +213,10 @@ final class FailureTest extends GHPD_Deploy_Test_Case {
         self::assertFalse($result['success']);
         self::assertStringContainsString('It is safe in', $result['message']);
         self::assertDirectoryDoesNotExist(self::LIVE);
-        self::assertSame(['plugins/store' => 'plugins/store'], get_option(GHPD_SWAP_KEY));
+        self::assertSame(['plugins/store'], self::watched());
 
         $broken = false;
-        GHPullDeploy_Swap::heal_after_stop();
+        self::page_request();
 
         self::assert_live('1.0');
         self::assertSame([], get_option(GHPD_SWAP_KEY));
@@ -168,21 +224,28 @@ final class FailureTest extends GHPD_Deploy_Test_Case {
 
     public function test_when_the_second_mapping_fails_the_first_one_goes_back(): void {
         self::put(WP_PLUGIN_DIR . '/extra', ['extra.php' => "<?php\n/* Plugin Name: Extra */\n", 'v1' => '1']);
-        self::github(self::under('plugin/store', self::plugin('2.0')) + ['extra/extra.php' => "<?php\n/* Plugin Name: Extra */\nif (\n"]);
+        self::github(self::under('plugin/store', self::plugin('2.0')) + ['extra/extra.php' => "<?php\n/* Plugin Name: Extra */\n"]);
+        self::make_fail('move', 0, static fn($from) => $from === WP_PLUGIN_DIR . '/extra');
 
         $result = self::deploy([self::MAPPING, ['repo_path' => 'extra', 'wp_path' => 'plugins/extra', 'required' => true]]);
 
-        self::assert_refused($result, 'extra.php is not valid PHP');
+        self::assert_refused($result, 'the live folder could not be renamed');
         self::assert_log('swapped with the live folder', $result);
         self::assert_log('Put the former version back: 1 folder(s)', $result);
         self::assertFileExists(WP_PLUGIN_DIR . '/extra/v1');
-        self::assertSame([self::LIVE, self::LIVE], $GLOBALS['ghpd_test']['forgotten'], 'compiled code is forgotten after the way back too');
+        $php = [self::LIVE . '/includes/orders.php', self::LIVE . '/store.php'];
+        self::assertSame([...$php, ...$php], $GLOBALS['ghpd_test']['forgotten'], 'compiled code is forgotten after the way back too');
     }
 
     public function test_a_failed_first_deploy_leaves_no_folder(): void {
         $extra = ['repo_path' => 'extra', 'wp_path' => 'plugins/extra', 'required' => true];
         self::github(self::under('extra', ['extra.php' => "<?php\n/* Plugin Name: Extra */\n"]) + self::under('plugin/store', self::plugin('2.0', ['store.php' => "<?php\n/* Plugin Name: Store */\nif (\n"])));
 
+        self::assertFalse(self::deploy([$extra, self::MAPPING])['success']);
+        self::assertDirectoryDoesNotExist(WP_PLUGIN_DIR . '/extra');
+
+        self::github(self::under('extra', ['extra.php' => "<?php\n/* Plugin Name: Extra */\n"]) + self::under('plugin/store', self::plugin('2.0')));
+        self::make_fail('move', 0, static fn($from) => $from === self::LIVE);
         self::assertFalse(self::deploy([$extra, self::MAPPING])['success']);
         self::assertDirectoryDoesNotExist(WP_PLUGIN_DIR . '/extra');
         self::assert_live('1.0');

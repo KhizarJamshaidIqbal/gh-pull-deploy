@@ -90,7 +90,8 @@ class GHPullDeploy_Webhook {
         self::respond(202, 'Deploy queued for ' . ($matched_source['label'] ?? $source_id) . ' commit ' . $commit);
     }
 
-    public static function run_async_deploy(string $source_id = ''): void {
+    /** @param bool $is_second_try The first try was stopped by the system; it is not tried a third time. */
+    public static function run_async_deploy(string $source_id = '', bool $is_second_try = false): void {
         $sources = self::get_sources();
 
         // Legacy: empty source_id → deploy first source (backward compat).
@@ -127,7 +128,7 @@ class GHPullDeploy_Webhook {
             }
 
             $deployer = new GHPullDeploy_Deployer();
-            $result   = $deployer->deploy($repo, $branch, $token, $mappings, '', !empty($source['allow_delete_first']));
+            $result   = $deployer->deploy($repo, $branch, $token, $mappings, '', !empty($source['allow_delete_first']), $source_id, !$is_second_try);
 
             // Another deploy (a manual one, or another source) has the folder. Without a second
             // try this push would never go live.

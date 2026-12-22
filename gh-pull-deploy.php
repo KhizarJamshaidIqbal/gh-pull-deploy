@@ -35,12 +35,13 @@ define('GHPD_WEBHOOK_SECRET_KEY', 'ghpd_webhook_secret');
 define('GHPD_MIGRATED_FLAG_KEY',  'ghpd_migrated_from_niagara');
 
 require_once GHPD_DIR . 'includes/class-swap.php';
+require_once GHPD_DIR . 'includes/class-watch.php';
 require_once GHPD_DIR . 'includes/class-deployer.php';
 require_once GHPD_DIR . 'includes/class-admin.php';
 require_once GHPD_DIR . 'includes/class-webhook.php';
 
 add_action('plugins_loaded', function () {
-    GHPullDeploy_Swap::heal_after_stop();
+    GHPullDeploy_Watch::heal_after_stop();
     GHPullDeploy_Migration::maybe_run();
     GHPullDeploy_Migration::maybe_migrate_v2();
     if (is_admin()) {
@@ -49,9 +50,9 @@ add_action('plugins_loaded', function () {
     GHPullDeploy_Webhook::register();
 });
 
-add_action('ghpd_run_webhook_deploy', function (string $source_id = '') {
-    GHPullDeploy_Webhook::run_async_deploy($source_id);
-}, 10, 1);
+add_action('ghpd_run_webhook_deploy', function (string $source_id = '', bool $is_second_try = false) {
+    GHPullDeploy_Webhook::run_async_deploy($source_id, $is_second_try);
+}, 10, 2);
 
 register_activation_hook(__FILE__, function () {
     if (version_compare(PHP_VERSION, '8.1', '<')) {

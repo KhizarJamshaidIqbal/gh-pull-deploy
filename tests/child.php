@@ -2,7 +2,8 @@
 /**
  * Not a test: one deploy in a process of its own, that stops at a given point.
  *
- * GHPD_STOP_AT: copying | between-renames | after-swap | exit-between-renames | exit-while-copying
+ * GHPD_STOP_AT: copying | copying-second | between-renames | after-swap | after-last-swap | cleaning
+ * (each also with "exit-" in front). GHPD_MAPPINGS: the mappings as JSON.
  * The "exit-" points end PHP the normal way; at the others the test kills the process.
  */
 
@@ -15,7 +16,10 @@ $stop_at = (string) getenv('GHPD_STOP_AT');
 $GLOBALS['wp_filesystem']         = new Fake_Filesystem();
 $GLOBALS['wp_filesystem']->before = static function (string $did, string ...$paths) use ($stop_at): ?bool {
     $here = match (str_replace('exit-', '', $stop_at)) {
-        'copying', 'while-copying' => $did === 'copy' && str_ends_with($paths[0], 'orders.php'),
+        'copying'                  => $did === 'copy' && str_ends_with($paths[0], 'orders.php'),
+        'copying-second'           => $did === 'copy' && preg_match('#-abc1234/(extra|build)/#', $paths[0]) === 1,
+        'after-last-swap'          => $did === 'moved' && preg_match('#/.ghpd/extra/new-#', $paths[0]) === 1,
+        'cleaning'                 => $did === 'unlink' && str_contains($paths[0], '/.ghpd/store/kept-'),
         'between-renames'          => $did === 'moved' && str_contains($paths[1], '/old-'),
         'after-swap'               => $did === 'moved' && str_contains($paths[0], '/new-'),
     };
@@ -30,6 +34,4 @@ $GLOBALS['wp_filesystem']->before = static function (string $did, string ...$pat
 };
 
 $token = 'ghp' . '_' . str_repeat('x', 30);
-echo json_encode((new GHPullDeploy_Deployer())->deploy('owner/repo', 'main', $token, [
-    ['repo_path' => 'plugin/store', 'wp_path' => 'plugins/store', 'required' => true],
-]));
+echo json_encode((new GHPullDeploy_Deployer())->deploy('owner/repo', 'main', $token, json_decode((string) getenv('GHPD_MAPPINGS'), true), '', false, 'abc', true));

@@ -48,8 +48,9 @@ Encrypted in `wp_options` via AES-256-CBC keyed by `wp_salt('auth')`. The salt i
 
 = 0.7.0 =
 * Changed: a deploy no longer deletes the live folder and then copies the new one. It copies the new version next to the live folder, checks it, and swaps the two folders by renaming. Before, a site ran without the plugin for as long as the copy took, and a copy that failed left it broken.
-* Checks before the swap: the folder is not empty, every file arrived with the right size, the main plugin file is there and is valid PHP. When a check fails, the live version stays.
-* When something fails after the swap started, the former version is put back, for all mappings of that deploy. This also works when PHP was stopped in the middle: the next page request or the next deploy repairs it.
+* Checks before the swap: the folder is not empty, every file arrived with the right size, the main plugin file is there, and every new or changed PHP file is valid PHP (not checked in vendor, node_modules and test folders). When a check fails, the live version stays.
+* When something fails after the swap started, the former version is put back, for all mappings of that deploy. This also works when PHP was stopped in the middle: the next page request or the next deploy repairs it, writes a row in the deploy log, and a webhook deploy is tried once more.
+* With several mappings, all copies are made and checked first; then the folders are swapped directly after each other.
 * The release before is kept in `.ghpd/` beside the live folder until the next deploy has succeeded. Allow disk space for it.
 * Two deploys at the same time no longer mix their files. The second one stops, and a webhook deploy tries again one minute later.
 * New box "Delete first" per source, off by default: only for hosts that cannot rename folders, it allows the old way. The deploy log says when this is the case.

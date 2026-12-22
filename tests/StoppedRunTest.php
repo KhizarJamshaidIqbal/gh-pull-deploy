@@ -35,7 +35,7 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
         self::assert_live('1.0');
         self::assertCount(1, self::work('new'), 'the unfinished copy is still there');
 
-        GHPullDeploy_Swap::heal_after_stop();
+        self::page_request();
 
         self::assert_live('1.0');
         self::assertSame([], get_option(GHPD_SWAP_KEY));
@@ -44,14 +44,9 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
     public function test_killed_between_the_renames_the_next_page_request_puts_the_former_version_back(): void {
         self::kill(self::start_child('between-renames'));
         self::assertDirectoryDoesNotExist(self::LIVE);
-        self::assertSame(['plugins/store' => 'plugins/store'], get_option(GHPD_SWAP_KEY));
+        self::assertSame(['plugins/store'], self::watched());
 
-        // A page request has no WP_Filesystem.
-        unset($GLOBALS['wp_filesystem']);
-        foreach ($GLOBALS['ghpd_test']['actions']['plugins_loaded'] as $callback) {
-            $callback();
-        }
-        $GLOBALS['wp_filesystem'] = new Fake_Filesystem();
+        self::page_request();
 
         self::assert_live('1.0');
         self::assertSame([], get_option(GHPD_SWAP_KEY));
@@ -60,7 +55,7 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
     public function test_killed_after_the_swap_the_checked_new_version_stays_live(): void {
         self::kill(self::start_child('after-swap'));
 
-        GHPullDeploy_Swap::heal_after_stop();
+        self::page_request();
 
         self::assert_live('2.0');
         self::assertSame([], get_option(GHPD_SWAP_KEY));
@@ -68,23 +63,20 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
 
     /** @return array<string, array{0: string}> */
     public static function exits(): array {
-        return ['while it copies' => ['exit-while-copying'], 'between the two renames' => ['exit-between-renames']];
+        return ['while it copies' => ['exit-copying'], 'between the two renames' => ['exit-between-renames']];
     }
 
     /** A time or memory limit ends PHP without catch and finally, but shutdown functions still run. */
     #[PHPUnit\Framework\Attributes\DataProvider('exits')]
     public function test_when_php_itself_stops_everything_is_put_right_at_once_and_logged(string $point): void {
-        $child = self::start_child($point);
-        while (proc_get_status($child)['running']) {
-            usleep(10000);
-        }
-        proc_close($child);
-        self::new_request();
+        self::wait_for(self::start_child($point));
 
         self::assert_live('1.0');
         self::assertSame([], self::work());
         self::assertSame([], get_option(GHPD_SWAP_KEY));
-        $row = array_slice(get_option(GHPD_LOG_KEY), -1)[0];
+        self::assertSame([], glob(WP_CONTENT_DIR . '/uploads/ghpd-tmp-*'), 'the whole repository is left in a public folder');
+        self::assertCount(1, self::log_rows());
+        $row = self::log_rows()[0];
         self::assertFalse($row['success']);
         self::assertStringContainsString('PHP stopped during the deploy', $row['message']);
     }
@@ -95,16 +87,16 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
         $GLOBALS['ghpd_test']['on_download'] = static fn() => self::fail('the second deploy downloaded');
 
         $result = self::deploy(null, true);
-        $page   = GHPullDeploy_Swap::heal_after_stop();
+        self::page_request();
         $after  = [self::snapshot(self::LIVE), self::work()];
-        $watch  = get_option(GHPD_SWAP_KEY);
+        $watch  = self::watched();
         self::kill($child);
 
         self::assertFalse($result['success']);
         self::assertTrue($result['busy']);
         self::assertSame('Another deploy is working on store. Nothing was changed.', $result['message']);
         self::assertSame($before, $after);
-        self::assertSame(['plugins/store' => 'plugins/store'], $watch, 'the first deploy is still watched');
+        self::assertSame(['plugins/store'], $watch, 'the first deploy is still watched');
 
         // The lock died with its process.
         unset($GLOBALS['ghpd_test']['on_download']);
@@ -115,7 +107,7 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
     public function test_a_page_request_does_not_interfere_between_the_renames_of_a_running_deploy(): void {
         $child = self::start_child('between-renames');
 
-        GHPullDeploy_Swap::heal_after_stop();
+        self::page_request();
         $touched = is_dir(self::LIVE);
         self::kill($child);
 
@@ -127,11 +119,11 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
         self::github(['theme/style.css' => 'new']);
 
         $result = self::deploy([['repo_path' => 'theme', 'wp_path' => 'themes/shop', 'required' => true]]);
-        $watch  = get_option(GHPD_SWAP_KEY);
+        $watch  = self::watched();
         self::kill($child);
 
         self::assertTrue($result['success'], $result['message']);
-        self::assertSame(['plugins/store' => 'plugins/store'], $watch, 'the other deploy is still watched');
+        self::assertSame(['plugins/store'], $watch, 'the other deploy is still watched');
     }
 
     public function test_two_deploys_of_different_folders_do_not_drop_each_other_from_the_watch_list(): void {
@@ -144,10 +136,10 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
 
         self::deploy([['repo_path' => 'plugin/store', 'wp_path' => 'plugins/copy', 'required' => true]]);
         self::new_request();
-        $watch = get_option(GHPD_SWAP_KEY);
+        $watch = self::watched();
         self::kill($child);
 
-        self::assertSame(['plugins/store' => 'plugins/store'], $watch);
+        self::assertSame(['plugins/store'], $watch);
     }
 
     public function test_leftovers_go_and_everything_that_is_not_ours_stays(): void {
@@ -226,12 +218,14 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
         foreach ([[time() - 60, false], [time() - 7200, true]] as [$started, $is_back]) {
             mkdir(self::WORK . '/lock', 0755, true);
             rename(self::LIVE, self::WORK . '/old-' . gmdate('YmdHis', $started) . '-0123abcd');
-            update_option(GHPD_SWAP_KEY, ['plugins/store' => 'plugins/store']);
+            update_option(GHPD_SWAP_KEY, [gmdate('YmdHis', $started) . '-0123abcd' => [
+                'state' => 'swap', 'repo' => 'o/r', 'folders' => ['plugins/store' => ['plugins/store', true]],
+            ]]);
 
-            GHPullDeploy_Swap::heal_after_stop();
+            self::page_request();
 
             self::assertSame($is_back, is_dir(self::LIVE));
-            self::assertSame($is_back ? [] : ['plugins/store' => 'plugins/store'], get_option(GHPD_SWAP_KEY));
+            self::assertSame($is_back ? [] : ['plugins/store'], self::watched());
             if (!$is_back) {
                 rename(self::WORK . '/' . self::work('old')[0], self::LIVE);
                 rmdir(self::WORK . '/lock');
@@ -240,9 +234,9 @@ final class StoppedRunTest extends GHPD_Deploy_Test_Case {
     }
 
     public function test_a_watch_list_with_strange_content_does_no_harm(): void {
-        foreach (['', 'text', ['../../outside' => '../../outside'], ['plugins/never-deployed' => 'plugins/never-deployed'], ['plugins/store'], ['plugins/store' => ['x']]] as $value) {
+        foreach (['', 'text', ['../../outside' => '../../outside'], ['plugins/never-deployed' => 'plugins/never-deployed'], ['plugins/store'], ['plugins/store' => ['x']], ['20260101000000-0123abcd' => ['state' => 'swap', 'folders' => ['plugins/store' => ['../x', true]]]], ['20260101000000-0123abcd' => ['state' => 'swap', 'folders' => 'x']]] as $value) {
             update_option(GHPD_SWAP_KEY, $value);
-            GHPullDeploy_Swap::heal_after_stop();
+            self::page_request();
             self::assert_live('1.0');
         }
         self::assertDirectoryDoesNotExist(WP_PLUGIN_DIR . '/.ghpd');

@@ -131,8 +131,8 @@ abstract class GHPD_Deploy_Test_Case extends PHPUnit\Framework\TestCase {
     }
 
     /** Start a deploy in a second PHP process and wait until it stands still at $stop_at. */
-    protected static function start_child(string $stop_at): mixed {
-        $env   = ['GHPD_TEST_ROOT' => GHPD_TEST_ROOT, 'GHPD_STOP_AT' => $stop_at] + getenv();
+    protected static function start_child(string $stop_at, ?array $mappings = null): mixed {
+        $env   = ['GHPD_TEST_ROOT' => GHPD_TEST_ROOT, 'GHPD_STOP_AT' => $stop_at, 'GHPD_MAPPINGS' => json_encode($mappings ?? [self::MAPPING])] + getenv();
         $child = proc_open([PHP_BINARY, __DIR__ . '/child.php'], [0 => ['pipe', 'r'], 1 => ['file', GHPD_TEST_ROOT . '/child.log', 'w'], 2 => ['file', GHPD_TEST_ROOT . '/child.err', 'w']], $pipes, null, $env);
         $until = microtime(true) + 120;
         while (!is_file(GHPD_TEST_ROOT . '/child-stopped')) {
@@ -146,9 +146,8 @@ abstract class GHPD_Deploy_Test_Case extends PHPUnit\Framework\TestCase {
         return $child;
     }
 
-    /** Kill it the hard way: no catch, no finally, no shutdown function. */
-    protected static function kill(mixed $child): void {
-        proc_terminate($child, 9);
+    /** Wait until it has ended by itself. */
+    protected static function wait_for(mixed $child): void {
         while (proc_get_status($child)['running']) {
             usleep(10000);
         }
@@ -156,19 +155,58 @@ abstract class GHPD_Deploy_Test_Case extends PHPUnit\Framework\TestCase {
         self::new_request();
     }
 
+    /** Kill it the hard way: no catch, no finally, no shutdown function. */
+    protected static function kill(mixed $child): void {
+        proc_terminate($child, 9);
+        self::wait_for($child);
+    }
+
     /** What follows runs as if it were another request: it reads the options again. */
     protected static function new_request(): void {
         unset($GLOBALS['ghpd_test']['cache']);
     }
 
+    /** A link, or on Windows a junction when this user may not create links. */
     protected static function link_folder(string $target, string $link): void {
-        if (!@symlink($target, $link)) {
-            self::markTestSkipped('This user may not create links (Windows).');
+        if (@symlink($target, $link)) {
+            return;
         }
+        exec('cmd /c mklink /J "' . str_replace('/', '\\', $link) . '" "' . str_replace('/', '\\', $target) . '" 2>&1', $output, $code);
+        if ($code !== 0) {
+            self::markTestSkipped('This user may not create links.');
+        }
+        clearstatcache(true);
+    }
+
+    /** A normal page request: it has no WP_Filesystem and reads the options again. */
+    protected static function page_request(): void {
+        $filesystem = $GLOBALS['wp_filesystem'];
+        unset($GLOBALS['wp_filesystem']);
+        self::new_request();
+        foreach ($GLOBALS['ghpd_test']['actions']['plugins_loaded'] as $callback) {
+            $callback();
+        }
+        $GLOBALS['wp_filesystem'] = $filesystem;
+        clearstatcache(true);
+    }
+
+    /** @return string[] folders on the watch list */
+    protected static function watched(): array {
+        $paths = [];
+        foreach ((array) get_option(GHPD_SWAP_KEY, []) as $record) {
+            array_push($paths, ...array_keys($record['folders']));
+        }
+        return $paths;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    protected static function log_rows(): array {
+        return (array) get_option(GHPD_LOG_KEY, []);
     }
 
     private static function wipe(string $dir): void {
-        if (is_link($dir) || is_file($dir)) {
+        // rmdir() also removes a junction, and only the junction; it fails for a folder with files.
+        if (is_link($dir) || is_file($dir) || @rmdir($dir)) {
             @unlink($dir) || @rmdir($dir);
             return;
         }

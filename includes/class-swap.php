@@ -11,11 +11,12 @@
  *   plugins/.ghpd/my-plugin/lock         held while a deploy runs; freed by the system when PHP dies
  *   plugins/.ghpd/my-plugin/new-<run>    the copy being made
  *   plugins/.ghpd/my-plugin/old-<run>    the former live folder, while the swap is not confirmed
+ *   plugins/.ghpd/my-plugin/aside-<run>  something that took the live place during the swap
  *   plugins/.ghpd/my-plugin/kept-<run>   the release before, kept until the next deploy succeeded
  *
- * The names are the only record that is needed: an "old-" folder without a live
- * folder means that a run was stopped between the two renames. WordPress skips
- * names that start with a dot when it looks for plugins and themes.
+ * An "old-" folder without a live folder means that a run was stopped between the
+ * two renames; GHPullDeploy_Watch repairs that. WordPress skips names that start
+ * with a dot when it looks for plugins and themes.
  *
  * @package gh-pull-deploy
  */
@@ -33,16 +34,20 @@ class GHPullDeploy_Busy extends Exception {}
 final class GHPullDeploy_Swap {
 
     /** The only names this class ever deletes, and only directly inside its own work folder. */
-    private const OWN_NAME = '#^(new|old|kept)-(\d{14})-[0-9a-f]{8}$#';
+    private const OWN_NAME = '#^(new|old|aside|kept)-(\d{14})-[0-9a-f]{8}$#';
 
     /** Without a working lock, a leftover younger than this may belong to a running deploy. */
     private const UNLOCKED_LEFTOVER_AGE = 3600;
+
+    /** Not parsed: such folders often hold code for other PHP versions, or broken on purpose. */
+    private const NOT_PARSED = '#(^|/)(vendor|node_modules|tests?)/#i';
 
     private string $dest;
     private string $base;
     private string $work;
     private string $new;
     private string $old;
+    private string $aside;
     private string $kept;
 
     /** @var resource|null */
@@ -54,19 +59,40 @@ final class GHPullDeploy_Swap {
     /** True from the first rename until the swap is confirmed or undone. */
     private bool $moving = false;
 
+    /** Was a former version live when the swap began? */
+    private bool $had_live = false;
+
     /**
      * @param string $dest  Full path of the live folder.
      * @param string $outer When $dest lies inside another folder that the same deploy replaces: that
      *                      folder. The work folder then sits beside it, and never inside a live folder.
+     * @param string $run   Id of the deploy, from new_run().
      */
-    public function __construct(string $dest, string $outer = '') {
+    public function __construct(string $dest, string $outer, string $run) {
         $this->dest = untrailingslashit($dest);
-        $this->base = dirname(untrailingslashit($outer !== '' ? $outer : $dest));
+        $this->base = dirname(untrailingslashit($outer));
         $this->work = $this->base . '/.ghpd/' . str_replace('/', '~', substr($this->dest, strlen($this->base) + 1));
-        $run        = gmdate('YmdHis') . '-' . bin2hex(random_bytes(4));
         $this->new  = $this->work . '/new-' . $run;
         $this->old  = $this->work . '/old-' . $run;
+        $this->aside = $this->work . '/aside-' . $run;
         $this->kept = $this->work . '/kept-' . $run;
+    }
+
+    public static function new_run(): string {
+        return gmdate('YmdHis') . '-' . bin2hex(random_bytes(4));
+    }
+
+    public static function is_run(string $run): bool {
+        return (bool) preg_match(self::OWN_NAME, 'new-' . $run);
+    }
+
+    /** For hosts without file locks: a run that started this long ago cannot be running any more. */
+    public static function is_old_run(string $run): bool {
+        return self::age('new-' . $run) >= self::UNLOCKED_LEFTOVER_AGE;
+    }
+
+    public function has_work_dir(): bool {
+        return is_dir($this->work);
     }
 
     /* ═══════════════════ One deploy at a time ═══════════════════ */
@@ -77,7 +103,7 @@ final class GHPullDeploy_Swap {
      * @return string "held", "busy" (another deploy has it) or "none" (this host cannot lock)
      */
     public function lock(): string {
-        if (!$this->make_work_dir()) {
+        if (!function_exists('flock') || !$this->make_work_dir()) {
             return 'none';
         }
         $handle = @fopen($this->work . '/lock', 'c');
@@ -123,7 +149,8 @@ final class GHPullDeploy_Swap {
     }
 
     /**
-     * Deal with what an earlier, stopped run left behind.
+     * Deal with what an earlier, stopped run left behind. An "old-" folder stays until this deploy
+     * has succeeded: it may be the only good copy.
      *
      * @return string[] lines for the deploy log
      */
@@ -133,10 +160,14 @@ final class GHPullDeploy_Swap {
             $notes[] = 'An earlier deploy was stopped in the middle of the swap: the former version of '
                 . basename($this->dest) . ' was put back.';
         }
-        // Nothing live and the put-back failed: that "old-" folder is the only copy there is.
-        $kinds = file_exists($this->dest) ? 'new|old' : 'new';
+        return array_merge($notes, $this->remove_leftovers('new'));
+    }
+
+    /** @return string[] lines for the deploy log */
+    private function remove_leftovers(string $kinds): array {
+        $notes = [];
         foreach ($this->own_folders($kinds) as $path) {
-            if (!$this->lock && $this->age($path) < self::UNLOCKED_LEFTOVER_AGE) {
+            if ($path === $this->old || (!$this->lock && self::age($path) < self::UNLOCKED_LEFTOVER_AGE)) {
                 continue;
             }
             $notes[] = $this->remove($path)
@@ -147,14 +178,9 @@ final class GHPullDeploy_Swap {
     }
 
     /** True while there is no live version, but a former one that could still be put back. */
-    private function is_broken(): bool {
+    public function is_broken(): bool {
         clearstatcache(true);
         return !file_exists($this->dest) && $this->own_folders('old') !== [];
-    }
-
-    /** For hosts without file locks: no live folder, and the run that took it away cannot be running any more. */
-    private function was_lost_long_ago(): bool {
-        return $this->is_broken() && $this->age($this->own_folders('old')[0]) >= self::UNLOCKED_LEFTOVER_AGE;
     }
 
     /* ═══════════════════ Copy and check ═══════════════════ */
@@ -162,11 +188,16 @@ final class GHPullDeploy_Swap {
     /**
      * Copy the new version next to the live folder and check it. Never touches the live folder.
      *
+     * @param array<int, array{0: string, 1: string}> $parts [path below the live folder, source folder];
+     *        the first one is the folder itself (''), others replace a folder inside the copy.
      * @throws GHPullDeploy_Swap_Not_Possible When this folder cannot be swapped at all.
      * @throws Exception                      When the copy or a check failed.
      */
-    public function stage(string $src): void {
-        if (is_link($this->dest)) {
+    public function stage(array $parts): void {
+        foreach ($parts as [$below, $src]) {
+            self::check_source($src, $this->dest . $below);
+        }
+        if (self::is_link($this->dest)) {
             throw new GHPullDeploy_Swap_Not_Possible('the live folder is a link to another place');
         }
         if (!$this->make_work_dir()) {
@@ -176,24 +207,75 @@ final class GHPullDeploy_Swap {
             throw new Exception("Could not create the work folder {$this->work} (disk full?).");
         }
 
-        $problem = self::problem($src, $this->dest);
-        if ($problem !== null) {
-            throw new Exception("The new version was refused: {$problem}");
+        $expected = [];
+        foreach ($parts as [$below, $src]) {
+            $expected = $this->copy_part($below, $src, $expected);
         }
-        if (!wp_mkdir_p($this->new)) {
-            throw new Exception("Could not create the staging folder {$this->new} (disk full?).");
-        }
-        $result = copy_dir($src, $this->new);
-        if (is_wp_error($result)) {
-            throw new Exception('The copy to the staging folder failed: ' . $result->get_error_message());
-        }
-
         $this->files = self::files($this->new);
-        $difference  = self::difference(self::files($src), $this->files);
-        $problem     = $difference ?? self::problem($this->new, $this->dest);
+        $problem     = self::difference($expected, $this->files);
+        foreach ($parts as [$below]) {
+            $problem ??= self::problem($this->new . $below, $this->dest . $below);
+        }
         if ($problem !== null) {
             throw new Exception("The staged copy was refused: {$problem}");
         }
+    }
+
+    /**
+     * @param array<string, int> $expected files the copy must hold so far
+     * @return array<string, int> the same with the files of this part
+     */
+    private function copy_part(string $below, string $src, array $expected): array {
+        global $wp_filesystem;
+        $target = $this->new . $below;
+        $prefix = $below === '' ? '' : substr($below, 1) . '/';
+        if ($below !== '' && file_exists($target)) {
+            $wp_filesystem->delete($target, true);
+            $expected = array_filter($expected, static fn($path) => !str_starts_with((string) $path, $prefix), ARRAY_FILTER_USE_KEY);
+        }
+        if (!wp_mkdir_p($target)) {
+            throw new Exception("Could not create the staging folder {$target} (disk full?).");
+        }
+        $result = copy_dir($src, $target);
+        if (is_wp_error($result)) {
+            throw new Exception('The copy to the staging folder failed: ' . $result->get_error_message());
+        }
+        foreach (self::files($src) as $path => $size) {
+            $expected[$prefix . $path] = $size;
+        }
+        return $expected;
+    }
+
+    /**
+     * All checks that need no copy, so that a bad version is refused before anything is written.
+     *
+     * @throws Exception When this version must not go live.
+     */
+    public static function check_source(string $src, string $dest): void {
+        $problem = self::problem($src, $dest) ?? self::broken_code($src, $dest);
+        if ($problem !== null) {
+            throw new Exception("The new version was refused: {$problem}");
+        }
+    }
+
+    /** Parse every PHP file that is new or differs from the live one. */
+    private static function broken_code(string $src, string $dest): ?string {
+        foreach (self::files($src) as $path => $size) {
+            $path = (string) $path;
+            if (!preg_match('/\.php$/i', $path) || preg_match(self::NOT_PARSED, $path)) {
+                continue;
+            }
+            $live = "{$dest}/{$path}";
+            if (is_file($live) && filesize($live) === $size
+                && file_get_contents($live) === file_get_contents("{$src}/{$path}")) {
+                continue;
+            }
+            $error = self::syntax_error("{$src}/{$path}");
+            if ($error !== null) {
+                return "{$path} is not valid PHP: {$error}";
+            }
+        }
+        return null;
     }
 
     /** @return int number of files in the checked copy */
@@ -258,7 +340,6 @@ final class GHPullDeploy_Swap {
         foreach ($iterator as $file) {
             $files[str_replace('\\', '/', $iterator->getSubPathname())] = (int) $file->getSize();
         }
-        ksort($files);
         return $files;
     }
 
@@ -269,16 +350,13 @@ final class GHPullDeploy_Swap {
      * @param array<string, int> $copy
      */
     public static function difference(array $source, array $copy): ?string {
-        if ($source === $copy) {
-            return null;
-        }
         $wrong = [];
         foreach ($source + $copy as $path => $size) {
             if (($source[$path] ?? null) !== ($copy[$path] ?? null)) {
                 $wrong[] = $path;
             }
         }
-        return sprintf(
+        return $wrong === [] ? null : sprintf(
             '%d of %d files are missing or have another size (first: %s)',
             count($wrong),
             count($source),
@@ -295,10 +373,10 @@ final class GHPullDeploy_Swap {
      * @throws Exception                      When the old folder could not be put back.
      */
     public function swap(): void {
-        clearstatcache(true);
-        $this->moving = true;
+        $this->moving   = true;
+        $this->had_live = $this->has_live();
 
-        if (file_exists($this->dest) && !self::move($this->dest, $this->old)) {
+        if ($this->had_live && !self::move($this->dest, $this->old)) {
             $reason       = self::last_error();
             $this->moving = false;
             throw new GHPullDeploy_Swap_Not_Possible("the live folder could not be renamed{$reason}");
@@ -306,7 +384,7 @@ final class GHPullDeploy_Swap {
 
         $moved = self::move($this->new, $this->dest);
         if ($moved && $this->is_in_place()) {
-            self::forget_compiled_code($this->dest);
+            self::forget_compiled_code($this->dest, $this->files);
             return;
         }
 
@@ -320,44 +398,78 @@ final class GHPullDeploy_Swap {
         throw new GHPullDeploy_Swap_Not_Possible("the staged folder could not be renamed{$reason}");
     }
 
+    public function has_live(): bool {
+        clearstatcache(true);
+        return file_exists($this->dest);
+    }
+
+    /** Go on, in another process, with a swap that a stopped run may have begun. */
+    public function resume(bool $had_live): void {
+        $this->moving   = true;
+        $this->had_live = $had_live;
+    }
+
+    /** Were both renames done? The second one took the staging folder away. */
+    public function is_swapped(): bool {
+        return $this->has_live() && !file_exists($this->new) && (!$this->had_live || is_dir($this->old));
+    }
+
+    /** After restore() said "lost": is there anything left that a later try could put right? */
+    public function can_try_again(): bool {
+        return is_dir($this->old) || $this->is_swapped();
+    }
+
     /**
      * Undo this swap, wherever it was stopped. Renames only.
      *
-     * @return string "nothing" (no rename was done), "restored", or "lost" (a former version
-     *                exists but could not be put back)
+     * @return string "nothing" (no rename was done), "restored", or "lost" (the former version
+     *                is not live)
      */
     public function restore(): string {
         if (!$this->moving) {
             return 'nothing';
         }
-        clearstatcache(true);
-        // The second rename took the staging folder away: what is live now is the new version.
-        if (!file_exists($this->new) && file_exists($this->dest) && !self::move($this->dest, $this->new)) {
+        if ($this->is_swapped() && !self::move($this->dest, $this->new)) {
             return 'lost';
         }
-        if (!file_exists($this->dest) && is_dir($this->old)) {
+        if (is_dir($this->old)) {
+            // A running request may have made a folder in the live place. It is not ours: set it aside.
+            if ($this->has_live() && !self::move($this->dest, $this->aside)) {
+                return 'lost';
+            }
             if (!self::move($this->old, $this->dest)) {
                 return 'lost';
             }
             self::forget_compiled_code($this->dest);
+        }
+        if ($this->had_live && !$this->has_live()) {
+            return 'lost';
         }
         $this->moving = false;
         return 'restored';
     }
 
     /**
-     * The whole deploy succeeded: keep the former version as "the release before" and
-     * remove the one kept until now.
+     * The whole deploy succeeded: keep the former version as "the release before". One rename.
      *
      * @return string[] lines for the deploy log
      */
-    public function confirm(): array {
+    public function finish(): array {
         $this->moving = false;
         if (!file_exists($this->old) || !self::move($this->old, $this->kept)) {
             return [];
         }
-        $notes = ['The former version is kept until the next deploy, in ' . substr($this->kept, strlen($this->base) + 1)];
-        foreach ($this->own_folders('kept') as $path) {
+        return ['The former version is kept until the next deploy, in ' . substr($this->kept, strlen($this->base) + 1)];
+    }
+
+    /**
+     * Remove what earlier deploys left, and the release kept until now. Slow, so it runs last.
+     *
+     * @return string[] lines for the deploy log
+     */
+    public function clean_up(): array {
+        $notes = $this->remove_leftovers('new|old|aside');
+        foreach (is_dir($this->kept) ? $this->own_folders('kept') : [] as $path) {
             if ($path !== $this->kept && !$this->remove($path)) {
                 $notes[] = 'Could not remove ' . basename($path) . '; the next deploy tries again.';
             }
@@ -369,40 +481,6 @@ final class GHPullDeploy_Swap {
     public function discard(): void {
         if (is_dir($this->new)) {
             $this->remove($this->new);
-        }
-    }
-
-    /**
-     * Runs on every request, but does nothing unless a deploy did not finish: puts a
-     * live folder back that was lost between the two renames.
-     */
-    public static function heal_after_stop(): void {
-        $pending = get_option(GHPD_SWAP_KEY);
-        if (!is_array($pending) || $pending === []) {
-            return;
-        }
-        $watched = [];
-        foreach ($pending as $path => $outer) {
-            if (!is_string($outer) || str_contains($path . $outer, '..')) {
-                continue;
-            }
-            $swap = new self(WP_CONTENT_DIR . '/' . $path, WP_CONTENT_DIR . '/' . $outer);
-            if (!is_dir($swap->work)) {
-                continue;
-            }
-            $state = $swap->lock();
-            if ($state === 'busy' || ($state === 'none' && !$swap->was_lost_long_ago())) {
-                $watched[$path] = $outer; // A deploy is running (or may be) and looks after its own folders.
-                continue;
-            }
-            $swap->put_back_after_stop();
-            if ($swap->is_broken()) {
-                $watched[$path] = $outer;
-            }
-            $swap->unlock();
-        }
-        if ($watched !== $pending) {
-            update_option(GHPD_SWAP_KEY, $watched, true);
         }
     }
 
@@ -422,24 +500,27 @@ final class GHPullDeploy_Swap {
         if (!is_dir($this->base) || !wp_mkdir_p($this->work)) {
             return false;
         }
-        $root  = dirname($this->work);
+        self::close_for_web(dirname($this->work));
+        return true;
+    }
+
+    public static function close_for_web(string $dir): void {
         $guard = [
             '.htaccess' => "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n"
                 . "<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n",
             'index.php' => "<?php\n// Silence is golden.\n",
         ];
         foreach ($guard as $name => $content) {
-            if (!file_exists("{$root}/{$name}")) {
-                @file_put_contents("{$root}/{$name}", $content);
+            if (!file_exists("{$dir}/{$name}")) {
+                @file_put_contents("{$dir}/{$name}", $content);
             }
         }
-        return true;
     }
 
     /**
      * Folders in the work folder that carry one of our names, newest first.
      *
-     * @param string $kinds "new", "old", "kept" or several, separated by |
+     * @param string $kinds "new", "old", "aside", "kept" or several, separated by |
      * @return string[]
      */
     private function own_folders(string $kinds): array {
@@ -448,7 +529,7 @@ final class GHPullDeploy_Swap {
             $path = $this->work . '/' . $name;
             if (preg_match(self::OWN_NAME, (string) $name, $m)
                 && in_array($m[1], explode('|', $kinds), true)
-                && is_dir($path) && !is_link($path)) {
+                && is_dir($path) && !self::is_link($path)) {
                 $found[] = $path;
             }
         }
@@ -456,7 +537,7 @@ final class GHPullDeploy_Swap {
     }
 
     /** Seconds since the run that made this folder started. */
-    private function age(string $path): int {
+    private static function age(string $path): int {
         preg_match(self::OWN_NAME, basename($path), $m);
         return time() - (int) strtotime(($m[2] ?? gmdate('YmdHis')) . ' UTC');
     }
@@ -464,32 +545,53 @@ final class GHPullDeploy_Swap {
     /** Delete one of our own folders. A link inside it is removed as a link; what it points to stays. */
     private function remove(string $path): bool {
         global $wp_filesystem;
-        if (dirname($path) !== $this->work || !preg_match(self::OWN_NAME, basename($path)) || is_link($path)) {
+        if (dirname($path) !== $this->work || !preg_match(self::OWN_NAME, basename($path)) || self::is_link($path)) {
             return false;
         }
-        $links = [];
+        if (!self::remove_links($path)) {
+            return false;
+        }
+        $wp_filesystem->delete($path, true);
+        clearstatcache(true);
+        return !file_exists($path);
+    }
+
+    /** Remove the links below a folder, so that deleting it cannot reach what they point to. */
+    public static function remove_links(string $dir): bool {
         try {
-            $iterator = new RecursiveIteratorIterator(
-                new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS),
-                RecursiveIteratorIterator::SELF_FIRST
-            );
-            foreach ($iterator as $item) {
-                if ($item->isLink()) {
-                    $links[] = $item->getPathname();
-                }
-            }
+            $links = self::links_in($dir);
         } catch (Throwable $e) { // A folder that cannot be read may hold a link: leave it alone.
             return false;
         }
-        unset($iterator, $item);
         foreach ($links as $link) {
             if (!@unlink($link) && !@rmdir($link)) {
                 return false;
             }
         }
-        $wp_filesystem->delete($path, true);
-        clearstatcache(true);
-        return !file_exists($path);
+        return true;
+    }
+
+    /** @return string[] */
+    private static function links_in(string $dir): array {
+        $links = [];
+        foreach (new FilesystemIterator($dir, FilesystemIterator::SKIP_DOTS) as $item) {
+            if (self::is_link($item->getPathname())) {
+                $links[] = $item->getPathname();
+            } elseif ($item->isDir()) {
+                array_push($links, ...self::links_in($item->getPathname()));
+            }
+        }
+        return $links;
+    }
+
+    /** PHP does not call a Windows junction a link, but its real path is another one. */
+    private static function is_link(string $path): bool {
+        if (is_link($path) || PHP_OS_FAMILY !== 'Windows') {
+            return is_link($path);
+        }
+        // No is_dir() here: is_link() has just cached that a junction is "nothing".
+        $real = realpath($path);
+        return $real !== false && strcasecmp($real, realpath(dirname($path)) . '\\' . basename($path)) !== 0;
     }
 
     /** Rename, never over something that exists. Tries three times, for a file that is open for a moment. */
@@ -509,8 +611,9 @@ final class GHPullDeploy_Swap {
             } catch (Throwable $e) { // rename() is switched off on this host.
                 return false;
             }
-            if ($done) {
-                clearstatcache(true);
+            clearstatcache(true);
+            // Some file systems report a failure although the rename was done.
+            if ($done || (!file_exists($from) && file_exists($to))) {
                 return true;
             }
         }
@@ -522,11 +625,25 @@ final class GHPullDeploy_Swap {
         return $error ? ' (' . $error['message'] . ')' : '';
     }
 
-    /** copy_dir() did this for the staging path; the server knows the code under the live path. */
-    private static function forget_compiled_code(string $dir): void {
-        global $wp_filesystem;
-        if ($wp_filesystem && function_exists('wp_opcache_invalidate_directory')) {
-            wp_opcache_invalidate_directory($dir);
+    /**
+     * The server may still run the compiled code of the files that were at this path before.
+     * The main plugin file comes last, so that new code never starts with old parts.
+     *
+     * @param array<string, int>|null $files the files, when they are known already
+     */
+    private static function forget_compiled_code(string $dir, ?array $files = null): void {
+        $forget = function_exists('wp_opcache_invalidate') ? 'wp_opcache_invalidate' : 'opcache_invalidate';
+        if (!function_exists($forget)) {
+            return;
+        }
+        try {
+            $php  = preg_grep('/\.php$/i', array_map('strval', array_keys($files ?? self::files($dir))));
+            $main = array_intersect($php, self::main_files($dir));
+            foreach ([...array_diff($php, $main), ...$main] as $path) {
+                @$forget("{$dir}/{$path}", true);
+            }
+        } catch (Throwable $e) { // The swap itself is done; the server notices the new files a little later.
+            return;
         }
     }
 

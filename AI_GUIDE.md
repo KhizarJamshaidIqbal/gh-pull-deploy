@@ -50,7 +50,8 @@ The plugin **pulls** from GitHub. It does not need any inbound SSH/FTP credentia
 │  - foreach mapping:              │
 │      copy next to the live folder│
 │      check the copy              │
-│      swap by two renames         │
+│  - then swap all folders, each   │
+│    by two renames                │
 │  - any error: put all back       │
 │  - cleanup tmp dir               │
 │  - append result to log          │
@@ -74,7 +75,7 @@ All configuration lives in `wp_options`. There are NO hardcoded paths. Everythin
 | `ghpd_running` | transient (TTL 5 min) | Concurrency lock — prevents overlapping deploys |
 | `ghpd_migrated_from_niagara` | timestamp | Set after one-shot migration runs (idempotency flag) |
 
-Each source also has `allow_delete_first` (box "Delete first", off by default). `ghpd_swap_watch` holds the folders of a deploy that is running; it is empty at all other times.
+Each source also has `allow_delete_first` (box "Delete first", off by default). `ghpd_swap_watch` holds one record per deploy that is running (its state and its folders); it is empty at all other times, unless a former version could not be put back yet.
 
 ### What a deploy does with a folder
 
@@ -85,6 +86,7 @@ For `plugins/my-plugin` everything happens in `plugins/.ghpd/my-plugin/`:
 | `lock` | Held while a deploy works on this folder. It stays there; the system frees it when PHP ends. |
 | `new-<time>-<id>` | The new version while it is copied and checked. |
 | `old-<time>-<id>` | The former live folder during the swap. If you see it while `plugins/my-plugin` is missing, a run was stopped: the next page request or deploy puts it back. |
+| `aside-<time>-<id>` | Something another process created at the live path in the middle of a swap. Removed when the next deploy has succeeded. |
 | `kept-<time>-<id>` | The release before. Removed when the next deploy has succeeded. To go back by hand, rename the live folder away and this one to `my-plugin`; "Redeploy" does the same from GitHub. |
 
 `.ghpd/` can be deleted by hand while no deploy runs and the live folder is there.
@@ -177,8 +179,10 @@ Required flag: tick it if a missing source folder should fail the deploy. Untick
 | FAIL with "Mapping #N source missing" | repo_path doesn't exist in the pushed code | Check the path; either fix in repo or untick "Required" |
 | FAIL with "path safety check failed" | wp_path tries to escape `wp-content/` | Don't use `..`, don't use absolute paths; keep wp_path inside `wp-content/` |
 | FAIL with "folders cannot be swapped on this host" | The host refuses to rename that folder: no write permission in the parent, the folder is a link or a mount, or a file in it is locked | The live version was not changed. Fix the permission or try again. Only if it never works: tick "Delete first" for this source. The site then runs without that folder while it is copied |
-| FAIL with "The new version was refused" or "The staged copy was refused" | A check failed: main plugin file missing, renamed or not valid PHP, no files, or a file that did not arrive (disk full) | The live version was not changed. Fix the code, or free disk space, and deploy again |
+| FAIL with "The new version was refused" or "The staged copy was refused" | A check failed: main plugin file missing or renamed, a new or changed PHP file that this PHP version cannot parse, no files, or a file that did not arrive (disk full) | The live version was not changed. Fix the code, or free disk space, and deploy again |
 | FAIL with "Another deploy is working on ..." | Two deploys at the same time | A webhook deploy tries again by itself after one minute. A manual one: wait and click again |
+| Log row "The deploy was stopped ..." or "PHP stopped during ..." | The host ended PHP (time or memory limit, restart). The row says which version is live | A webhook deploy is tried once more by itself. If that one stops too, look at the PHP limits, then "Deploy now" |
+| Deploy OK, but old PHP code keeps running | WP-Cron runs from the command line and `opcache.validate_timestamps` is off: that process cannot clear the compiled code of the web server | Start the deploy with "Deploy now", or restart PHP |
 | Plugin activates but no admin menu | Multisite or capability issue | Ensure user has `manage_options` |
 | Deploy works but site shows old content | LiteSpeed/Cloudflare cache | Purge cache; for theme CSS append `?ver=$(date +%s)` to `wp_enqueue_style` |
 
@@ -239,6 +243,7 @@ If a project needs functionality the plugin doesn't expose, here's where to make
 | Need | Where |
 |---|---|
 | How a folder is replaced, checked and put back | `class-swap.php` |
+| What happens after a deploy was stopped | `class-watch.php` |
 | Different webhook URL | `class-webhook.php::handle_request()` query-var check |
 | Add support for GitLab/Bitbucket | New `class-webhook.php` for the new provider's signature scheme; update `download_zipball()` for their archive endpoint |
 | Send Slack/email notification on deploy | `class-webhook.php::run_async_deploy()` — append a `wp_remote_post` to your webhook URL after the log update |

@@ -148,7 +148,7 @@ final class GHPullDeploy_Admin {
             exit;
         }
         $deployer = new GHPullDeploy_Deployer();
-        $result = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings, '', !empty($source['allow_delete_first']));
+        $result = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings, '', !empty($source['allow_delete_first']), $source_id);
         $log = (array) get_option(GHPD_LOG_KEY, []);
         $log[] = [
             'time' => current_time('mysql'), 'success' => (bool) $result['success'],
@@ -196,7 +196,7 @@ final class GHPullDeploy_Admin {
         }
 
         $deployer = new GHPullDeploy_Deployer();
-        $result   = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings, $commit, !empty($source['allow_delete_first']));
+        $result   = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings, $commit, !empty($source['allow_delete_first']), $source_id);
 
         $log = (array) get_option(GHPD_LOG_KEY, []);
         $log[] = [

@@ -87,7 +87,11 @@ final class DeployTest extends GHPD_Deploy_Test_Case {
 
         self::deploy();
 
-        self::assertSame([self::LIVE], $GLOBALS['ghpd_test']['forgotten']);
+        self::assertSame(
+            [self::LIVE . '/includes/orders.php', self::LIVE . '/store.php'],
+            $GLOBALS['ghpd_test']['forgotten'],
+            'every PHP file once, and the main file last'
+        );
     }
 
     public function test_themes_and_plain_folders_work_as_before(): void {
@@ -151,6 +155,7 @@ final class DeployTest extends GHPD_Deploy_Test_Case {
             'main file has new name'  => [['store.php' => null, 'shop.php' => "<?php\n/* Plugin Name: Store */\n"], 'main plugin file store.php of the active plugin is missing'],
             'main file is empty'      => [['store.php' => ''], 'main plugin file store.php of the active plugin is missing'],
             'main file does not parse' => [['store.php' => "<?php\n/* Plugin Name: Store */\nfunction ( {\n"], 'store.php is not valid PHP'],
+            'another file does not parse' => [['includes/orders.php' => "<?php\nfunction ( {\n"], 'includes/orders.php is not valid PHP'],
             'main file is cut off'    => [['store.php' => "<?php\n/* Plugin Name: Store */\nif (true) {\n"], 'store.php is not valid PHP'],
         ];
     }
@@ -170,6 +175,24 @@ final class DeployTest extends GHPD_Deploy_Test_Case {
             self::assert_live('1.0');
             self::assert_no_leftovers();
         }
+    }
+
+    public function test_a_file_that_is_live_already_or_belongs_to_a_library_is_not_parsed(): void {
+        $odd = "<?php\nfunction ( {\n";
+        self::put(self::LIVE, self::plugin('1.0', ['includes/template.php' => $odd]));
+        self::github_plugin('2.0', ['includes/template.php' => $odd, 'vendor/x/php99.php' => $odd, 'tests/broken.php' => $odd]);
+
+        $result = self::deploy();
+
+        self::assertTrue($result['success'], $result['message']);
+    }
+
+    public function test_file_names_that_look_like_numbers_are_compared_right(): void {
+        self::assertNull(GHPullDeploy_Swap::difference(['10' => 1, '1a' => 2, '2' => 3], ['2' => 3, '10' => 1, '1a' => 2]));
+
+        self::github_plugin('2.0', ['10' => 'a', '1a' => 'b', '2' => 'c', '1e3' => 'd', '1000.0' => 'e']);
+        $result = self::deploy();
+        self::assertTrue($result['success'], $result['message']);
     }
 
     public function test_a_plugin_that_is_not_active_may_rename_its_main_file(): void {

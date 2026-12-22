@@ -71,6 +71,42 @@ final class SettingsTest extends GHPD_Deploy_Test_Case {
         self::assertLessThanOrEqual($after + 60, $next);
     }
 
+    public function test_a_webhook_deploy_that_was_killed_is_tried_once_more_and_not_a_third_time(): void {
+        update_option(GHPD_SOURCES_KEY, [self::source()]);
+        self::kill(self::start_child('copying'));
+
+        self::page_request();
+
+        self::assertNotFalse(wp_next_scheduled('ghpd_run_webhook_deploy', ['abc', true]));
+        self::assertSame('The deploy was stopped before any live folder changed.', self::last_log()['message']);
+        self::assertSame('abc', self::last_log()['source_id']);
+
+        // The second try is stopped as well. Its record says so.
+        $GLOBALS['ghpd_test']['events'] = [];
+        $record = null;
+        $GLOBALS['ghpd_test']['on_download'] = static function () use (&$record): void {
+            self::new_request();
+            $record = get_option(GHPD_SWAP_KEY);
+        };
+        ($GLOBALS['ghpd_test']['actions']['ghpd_run_webhook_deploy'][0])('abc', true);
+        self::assert_live('2.0');
+        update_option(GHPD_SWAP_KEY, $record);
+        self::page_request();
+        self::assertSame('The deploy was stopped before any live folder changed.', self::last_log()['message']);
+        self::assertSame([], $GLOBALS['ghpd_test']['events']);
+    }
+
+    /** Above all a "Redeploy" of an older commit: the retry would replace it with the newest code. */
+    public function test_a_stopped_deploy_is_not_tried_again_when_the_same_source_is_deployed_by_hand(): void {
+        self::kill(self::start_child('copying'));
+        $token = 'ghp' . '_' . str_repeat('x', 30);
+
+        $result = (new GHPullDeploy_Deployer())->deploy('owner/repo', 'main', $token, [self::MAPPING], str_repeat('b', 40), false, 'abc');
+
+        self::assertTrue($result['success'], $result['message']);
+        self::assertSame([], $GLOBALS['ghpd_test']['events']);
+    }
+
     public function test_saving_keeps_every_old_field_and_the_new_box(): void {
         update_option(GHPD_SOURCES_KEY, [self::source(['id' => 'old']), self::source(['id' => 'abc', 'allow_delete_first' => true])]);
         $admin = new GHPullDeploy_Admin();

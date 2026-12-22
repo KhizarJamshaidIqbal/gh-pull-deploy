@@ -7,8 +7,9 @@
  * is forced to live inside WP_CONTENT_DIR via realpath() check.
  *
  * A live folder is never deleted first: GHPullDeploy_Swap copies the new version
- * next to it, checks the copy and swaps the two by renaming. All mappings of a
- * deploy go live together or not at all.
+ * next to it, checks the copy and swaps the two by renaming. The swaps start when
+ * the copies of all mappings are ready, and follow each other directly. If one
+ * fails, all folders of the deploy get their former version back.
  *
  * @package gh-pull-deploy
  */
@@ -24,20 +25,24 @@ class GHPullDeploy_Deployer {
 
     private array $log = [];
 
-    /** @var GHPullDeploy_Swap[] one per live folder, only to hold its lock */
-    private array $locks = [];
+    /** @var array<string, GHPullDeploy_Swap> one per live folder of the mappings; holds its lock */
+    private array $folders = [];
 
-    /** @var GHPullDeploy_Swap[] swaps of this deploy, in order */
+    /** @var array<string, GHPullDeploy_Swap> those of them that this deploy swaps, in order */
     private array $swaps = [];
 
     /** @var array<string, string> live folder => the outermost folder of this deploy it lies in (or itself) */
     private array $outer = [];
 
-    /** @var array<string, string> the same, relative to wp-content: this deploy's part of the watch list */
-    private array $watched = [];
+    private string $run = '';
+    private ?GHPullDeploy_Watch $watch = null;
+    private ?string $tmp_dir = null;
 
     /** True from the first lock until everything is settled. */
     private bool $open = false;
+
+    /** Every folder has its new version. From here on nothing is put back. */
+    private bool $is_live = false;
 
     /**
      * Execute a deploy.
@@ -50,6 +55,8 @@ class GHPullDeploy_Deployer {
      *                         Empty string = deploy the branch HEAD (default, unchanged behaviour).
      * @param bool   $allow_delete_first Setting of the source: when this host cannot rename a folder,
      *                         delete the live folder and copy the new one, as before 0.7.0.
+     * @param string $source_id   For the log row of a deploy that was stopped.
+     * @param bool   $queue_again Queue the webhook job of that source once more when this deploy is stopped.
      * @return array {success: bool, message: string, log: string[], commit_sha: ?string,
      *                commit_message: ?string, commit_author: ?string, commit_date: ?string, repo: string,
      *                busy: bool (another deploy holds the same folder; try again later)}
@@ -60,15 +67,19 @@ class GHPullDeploy_Deployer {
         string $token,
         array $mappings,
         string $ref = '',
-        bool $allow_delete_first = false
+        bool $allow_delete_first = false,
+        string $source_id = '',
+        bool $queue_again = false
     ): array {
         $this->log     = [];
-        $this->locks   = [];
+        $this->folders = [];
         $this->swaps   = [];
         $this->outer   = [];
-        $this->watched = [];
-        $tmp_dir = null;
-        $this->prepare_php($repo);
+        $this->is_live = false;
+        $this->tmp_dir = null;
+        $this->run     = GHPullDeploy_Swap::new_run();
+        $this->watch   = new GHPullDeploy_Watch($this->run, $repo, $source_id, $queue_again);
+        $this->prepare_php();
 
         try {
             if (!preg_match('#^[\w.-]+/[\w.-]+$#', $repo)) {
@@ -112,15 +123,19 @@ class GHPullDeploy_Deployer {
                 throw new Exception('Could not initialize WP_Filesystem.');
             }
 
+            GHPullDeploy_Watch::heal_after_stop($source_id);
+
             // Before the download, so that of two deploys the later one also fetches the later code.
             $this->lock_folders($mappings);
             $this->remove_stale_tmp_dirs();
 
             $upload = wp_upload_dir();
             $tmp_dir = trailingslashit($upload['basedir']) . 'ghpd-tmp-' . wp_generate_password(8, false);
+            $this->tmp_dir = $tmp_dir;
             if (!wp_mkdir_p($tmp_dir)) {
                 throw new Exception("Could not create temp dir at {$tmp_dir}");
             }
+            GHPullDeploy_Swap::close_for_web($tmp_dir);
             $this->add_log("Temp dir: {$tmp_dir}");
 
             $zip_path = trailingslashit($tmp_dir) . 'source.zip';
@@ -132,6 +147,7 @@ class GHPullDeploy_Deployer {
             $meta = $this->fetch_commit_meta($repo, $target, $token);
             $commit_sha = $meta['sha']
                 ?: ($header_sha !== '' && $header_sha !== 'unknown' ? $header_sha : null);
+            $this->watch->set_commit($commit_sha);
             if ($commit_sha !== null) {
                 $this->add_log('Commit: ' . substr($commit_sha, 0, 8)
                     . ($meta['message'] !== null ? ' — ' . self::first_line((string) $meta['message']) : ''));
@@ -160,39 +176,20 @@ class GHPullDeploy_Deployer {
                 }
             }
 
-            $synced = 0;
-            $skipped = 0;
-
-            foreach ($mappings as $i => $m) {
-                $src  = $this->source_path($inner, $m);
-                $dest = $this->live_path($m);
-
-                if (!$this->is_inside_wp_content($dest)) {
-                    throw new Exception("Mapping #{$i} dest path safety check failed: {$dest}");
-                }
-                if (!is_dir($src)) {
-                    $this->add_log("Mapping #{$i}: source absent ({$m['repo_path']}) — skipping (optional)");
-                    $skipped++;
-                    continue;
-                }
-
-                $this->replace_folder($i, $src, $dest, $allow_delete_first);
-                $this->add_log("Mapping #{$i} synced: {$m['repo_path']} → {$m['wp_path']}");
-                $synced++;
+            [$units, $synced, $skipped] = $this->plan($mappings, $inner);
+            $this->replace_folders($units, $allow_delete_first);
+            foreach ($synced as $line) {
+                $this->add_log($line);
             }
+            $this->go_live();
+            $this->clean_up();
 
-            foreach ($this->swaps as $swap) {
-                $this->add_logs($swap->confirm());
-            }
-            $this->close();
-            $this->add_log("Done: {$synced} synced, {$skipped} skipped");
-
-            $this->safe_remove_tmp($tmp_dir);
-            $this->add_log('Cleaned up temp dir');
+            $message = sprintf('%d synced, %d skipped', count($synced), $skipped);
+            $this->add_log("Done: {$message}");
 
             return [
                 'success'        => true,
-                'message'        => "Deploy complete ({$synced} synced, {$skipped} skipped).",
+                'message'        => "Deploy complete ({$message}).",
                 'log'            => $this->log,
                 'commit_sha'     => $commit_sha,
                 'commit_message' => $meta['message'],
@@ -205,10 +202,7 @@ class GHPullDeploy_Deployer {
         } catch (Throwable $e) {
             $this->add_log('ERROR: ' . $e->getMessage());
             $this->roll_back();
-
-            if ($tmp_dir) {
-                $this->safe_remove_tmp($tmp_dir);
-            }
+            $this->remove_tmp_dir();
 
             return [
                 'success'        => false,
@@ -225,31 +219,112 @@ class GHPullDeploy_Deployer {
     }
 
     /**
-     * Copy, check and swap one folder. When this host cannot rename the folder, the old way
-     * (delete, then copy) is used only if the setting of the source allows it.
+     * What goes where. A mapping inside the folder of another one becomes a part of that folder's
+     * copy, so that both go live with the same rename.
+     *
+     * @return array{0: array<string, array{index: int|string, parts: array<int, array{0: string, 1: string}>}>, 1: string[], 2: int}
+     *         live folder => its parts; one log line per mapping that is synced; number of skipped mappings
      */
-    private function replace_folder(int|string $i, string $src, string $dest, bool $allow_delete_first): void {
-        $swap = new GHPullDeploy_Swap($dest, $this->outer[$dest]);
-        $this->swaps[] = $swap;
-        try {
-            $swap->stage($src);
-            $this->add_log("Mapping #{$i}: copied next to the live folder and checked ({$swap->file_count()} files)");
-            if (GHPullDeploy_Swap::lacks_plugin_header($src, $dest)) {
+    private function plan(array $mappings, string $inner): array {
+        $present = [];
+        $synced  = [];
+        foreach ($mappings as $i => $m) {
+            $dest = $this->live_path($m);
+            if (!$this->is_inside_wp_content($this->outer[$dest])) {
+                throw new Exception("Mapping #{$i} dest path safety check failed: {$dest}");
+            }
+            $src = $this->source_path($inner, $m);
+            if (!is_dir($src)) {
+                $this->add_log("Mapping #{$i}: source absent ({$m['repo_path']}) — skipping (optional)");
+                continue;
+            }
+            $present[$i] = [$src, $dest];
+            $synced[]    = "Mapping #{$i} synced: {$m['repo_path']} → {$m['wp_path']}";
+        }
+
+        $units = [];
+        foreach ($present as $i => [$src, $dest]) {
+            $root = self::outermost($dest, array_column($present, 1));
+            if ($dest === $root) {
+                if (!$this->is_inside_wp_content($root)) {
+                    throw new Exception("Mapping #{$i} dest path safety check failed: {$dest}");
+                }
+                // The whole folder is replaced, with everything mapped into it so far.
+                $units[$root] = ['index' => $i, 'parts' => []];
+            }
+            if (!isset($units[$root])) {
+                $this->add_log("Mapping #{$i}: has no effect, because a later mapping replaces the whole folder around it");
+                continue;
+            }
+            $units[$root]['parts'][] = [substr($dest, strlen($root)), $src];
+        }
+        return [$units, $synced, count($mappings) - count($present)];
+    }
+
+    /** The shortest of these paths that contains $dest, or $dest itself. */
+    private static function outermost(string $dest, array $paths): string {
+        $around = array_filter($paths, static fn($other) => str_starts_with($dest . '/', $other . '/'));
+        usort($around, static fn($a, $b) => strlen($a) <=> strlen($b));
+        return $around[0];
+    }
+
+    /**
+     * Copy and check every folder first, then swap them all directly after each other. A folder that
+     * this host cannot rename comes last, the old way, and only if the setting of the source allows it.
+     */
+    private function replace_folders(array $units, bool $allow_delete_first): void {
+        $by_hand = [];
+        foreach ($units as $dest => ['index' => $i, 'parts' => $parts]) {
+            $swap = $this->swaps[$dest] = $this->folders[$dest];
+            try {
+                $swap->stage($parts);
+                $this->add_log("Mapping #{$i}: copied next to the live folder and checked ({$swap->file_count()} files)");
+            } catch (GHPullDeploy_Swap_Not_Possible $e) {
+                $this->allow_old_way($i, $e, $allow_delete_first);
+                $by_hand[$dest] = $units[$dest];
+            }
+            if (GHPullDeploy_Swap::lacks_plugin_header($parts[0][1], $dest)) {
                 $this->add_log("Mapping #{$i}: note, no PHP file with a \"Plugin Name\" header in this folder");
             }
-            $swap->swap();
-            $this->add_log("Mapping #{$i}: swapped with the live folder");
-        } catch (GHPullDeploy_Swap_Not_Possible $e) {
-            $swap->discard();
-            $this->add_log("Mapping #{$i}: folders cannot be swapped on this host: {$e->getMessage()}");
-            if (!$allow_delete_first) {
-                throw new Exception(
-                    "Mapping #{$i} was not deployed: folders cannot be swapped on this host ({$e->getMessage()})."
-                    . ' The live folder was not changed. To use the old way, tick "Delete first" for this source.'
-                );
+        }
+
+        $this->renew_time_limit();
+        foreach (array_diff_key($this->swaps, $by_hand) as $dest => $swap) {
+            $this->watch->add($this->relative($dest), $this->relative($this->outer[$dest]), $swap->has_live());
+        }
+        $this->watch->save($by_hand === [] ? GHPullDeploy_Watch::SWAP : GHPullDeploy_Watch::DELETE_FIRST);
+        foreach (array_diff_key($units, $by_hand) as $dest => $unit) {
+            try {
+                $this->swaps[$dest]->swap();
+                $this->add_log("Mapping #{$unit['index']}: swapped with the live folder");
+            } catch (GHPullDeploy_Swap_Not_Possible $e) {
+                $this->allow_old_way($unit['index'], $e, $allow_delete_first);
+                $by_hand[$dest] = $unit;
             }
-            $this->add_log("Mapping #{$i}: old way used (delete, then copy), because this source allows it. It cannot be undone");
-            $this->delete_then_copy($src, $dest);
+        }
+
+        if ($by_hand !== []) {
+            foreach (array_keys($by_hand) as $dest) {
+                $this->watch->add($this->relative($dest), $this->relative($this->outer[$dest]));
+            }
+            $this->watch->save(GHPullDeploy_Watch::DELETE_FIRST);
+        }
+        foreach ($by_hand as $dest => $unit) {
+            $this->swaps[$dest]->discard();
+            $this->add_log("Mapping #{$unit['index']}: old way used (delete, then copy), because this source allows it. It cannot be undone");
+            foreach ($unit['parts'] as [$below, $src]) {
+                $this->delete_then_copy($src, $dest . $below);
+            }
+        }
+    }
+
+    private function allow_old_way(int|string $i, GHPullDeploy_Swap_Not_Possible $e, bool $is_allowed): void {
+        $this->add_log("Mapping #{$i}: folders cannot be swapped on this host: {$e->getMessage()}");
+        if (!$is_allowed) {
+            throw new Exception(
+                "Mapping #{$i} was not deployed: folders cannot be swapped on this host ({$e->getMessage()})."
+                . ' The live folder was not changed. To use the old way, tick "Delete first" for this source.'
+            );
         }
     }
 
@@ -446,12 +521,12 @@ class GHPullDeploy_Deployer {
     private function delete_then_copy(string $src, string $dest): void {
         global $wp_filesystem;
 
-        $problem = GHPullDeploy_Swap::problem($src, $dest);
-        if ($problem !== null) {
-            throw new Exception("The new version was refused: {$problem}");
-        }
+        GHPullDeploy_Swap::check_source($src, $dest);
 
         if ($wp_filesystem->exists($dest)) {
+            if (is_dir($dest) && !is_link($dest) && !GHPullDeploy_Swap::remove_links($dest)) {
+                throw new Exception("A link inside {$dest} could not be removed. Nothing else in it was changed.");
+            }
             $wp_filesystem->delete($dest, true);
         }
 
@@ -481,95 +556,119 @@ class GHPullDeploy_Deployer {
         $this->open = true;
         $paths = array_unique(array_map([$this, 'live_path'], $mappings));
         foreach ($paths as $dest) {
-            $around = array_filter($paths, static fn($other) => str_starts_with($dest . '/', $other . '/'));
-            usort($around, static fn($a, $b) => strlen($a) <=> strlen($b));
-            $this->outer[$dest] = $around[0];
-            if (!$this->is_inside_wp_content($around[0])) {
+            $this->outer[$dest] = self::outermost($dest, $paths);
+            if (!$this->is_inside_wp_content($this->outer[$dest])) {
                 continue; // Refused later on, when its turn comes.
             }
-            $swap  = new GHPullDeploy_Swap($dest, $around[0]);
-            $state = $swap->lock();
+            $folder = new GHPullDeploy_Swap($dest, $this->outer[$dest], $this->run);
+            $state  = $folder->lock();
             if ($state === 'busy') {
                 throw new GHPullDeploy_Busy('Another deploy is working on ' . basename($dest) . '. Nothing was changed.');
             }
             if ($state === 'none') {
                 $this->add_log('This host cannot lock ' . basename($dest) . '; do not start two deploys at the same time');
             }
-            $this->locks[] = $swap;
-            $this->add_logs($swap->recover());
-            $this->watched[$this->relative($dest)] = $this->relative($around[0]);
+            $this->folders[$dest] = $folder;
+            $this->add_logs($folder->recover());
+            $this->watch->add($this->relative($dest), $this->relative($this->outer[$dest]));
         }
-        $this->watch(true);
+        $this->watch->save(GHPullDeploy_Watch::COPY);
     }
 
-    /**
-     * Put the folders of this deploy on the watch list, or take them off. A page request puts a watched
-     * folder back when this process died between the two renames. Autoloaded, so that costs no query.
-     */
-    private function watch(bool $on): void {
-        // A deploy of another folder may have changed the list since this process read it.
-        foreach (['alloptions', 'notoptions', GHPD_SWAP_KEY] as $key) {
-            wp_cache_delete($key, 'options');
-        }
-        $list = array_diff_key((array) get_option(GHPD_SWAP_KEY, []), $this->watched);
-        update_option(GHPD_SWAP_KEY, $on ? $list + $this->watched : $list, true);
-    }
-
-    /** Undo every swap of this deploy, last one first. */
-    private function roll_back(): void {
-        $results = array_map(static fn(GHPullDeploy_Swap $swap) => $swap->restore(), array_reverse($this->swaps));
+    /** All folders are new: settle that first, with a few renames, before any slow clean-up. */
+    private function go_live(): void {
+        $this->is_live = true;
+        $this->watch->save(GHPullDeploy_Watch::DONE);
         foreach ($this->swaps as $swap) {
-            $swap->discard();
+            $this->add_logs($swap->finish());
         }
-        $restored = count(array_keys($results, 'restored', true));
-        $is_lost  = in_array('lost', $results, true);
+    }
+
+    /** Still under the lock. A problem here is worth a line in the log, but the deploy has succeeded. */
+    private function clean_up(): void {
+        try {
+            $this->renew_time_limit();
+            foreach ($this->folders as $folder) {
+                $this->add_logs($folder->clean_up());
+            }
+            $this->remove_tmp_dir();
+            $this->add_log('Cleaned up temp dir');
+        } catch (Throwable $e) {
+            $this->add_log('The clean-up is not complete: ' . $e->getMessage());
+        }
+        $this->watch->remove();
+        $this->close();
+    }
+
+    /** Undo every swap of this deploy, last one first. A folder that is still lost stays on the watch list. */
+    private function roll_back(): void {
+        $restored = 0;
+        $lost     = [];
+        foreach (array_reverse($this->swaps) as $dest => $swap) {
+            $result    = $swap->restore();
+            $restored += $result === 'restored' ? 1 : 0;
+            if ($result === 'lost' && $swap->can_try_again()) {
+                $lost[] = $this->relative($dest);
+            } else {
+                $swap->discard();
+            }
+        }
+        foreach ($this->folders as $dest => $folder) {
+            if ($folder->is_broken()) {
+                $lost[] = $this->relative($dest);
+            }
+        }
         if ($restored > 0) {
             $this->add_log("Put the former version back: {$restored} folder(s)");
         }
-        if ($is_lost) {
+        if ($lost !== []) {
             $this->add_log('A former version could not be put back; the next page request and the next deploy try again');
+            $this->watch->save(GHPullDeploy_Watch::LOST, $lost);
+        } elseif ($this->folders !== []) {
+            $this->watch->remove();
         }
-        $this->close(!$is_lost);
+        $this->close();
     }
 
-    /** End of the deploy: free the locks, and stop watching unless a folder is still lost. */
-    private function close(bool $settled = true): void {
-        if ($settled && $this->watched !== []) {
-            $this->watch(false);
+    private function close(): void {
+        foreach ($this->folders as $folder) {
+            $folder->unlock();
         }
-        foreach ($this->locks as $swap) {
-            $swap->unlock();
-        }
-        $this->locks = [];
-        $this->swaps = [];
-        $this->open  = false;
+        $this->folders = [];
+        $this->swaps   = [];
+        $this->open    = false;
     }
 
     /** A closed browser must not stop a deploy, and a stop by PHP itself must not leave it half done. */
-    private function prepare_php(string $repo): void {
+    private function prepare_php(): void {
         ignore_user_abort(true);
-        $limit = (int) ini_get('max_execution_time');
-        if ($limit > 0 && $limit < 300 && function_exists('set_time_limit')) {
-            @set_time_limit(300);
-        }
-        register_shutdown_function(function () use ($repo): void {
+        $this->renew_time_limit();
+        register_shutdown_function(function (): void {
             if (!$this->open) {
                 return;
             }
+            $this->renew_time_limit();
             $this->add_log('ERROR: PHP stopped during the deploy (time or memory limit?)');
-            $this->roll_back();
-            $log   = (array) get_option(GHPD_LOG_KEY, []);
-            $log[] = [
-                'time'    => current_time('mysql'),
-                'success' => false,
-                'message' => 'PHP stopped during the deploy (time or memory limit?)',
-                'commit'  => null,
-                'repo'    => $repo,
-                'label'   => $repo,
-                'log'     => $this->log,
-            ];
-            update_option(GHPD_LOG_KEY, array_slice($log, -100), false);
+            if ($this->is_live) {
+                foreach ($this->swaps as $swap) {
+                    $swap->finish();
+                }
+                $this->watch->remove();
+                $this->close();
+            } else {
+                $this->roll_back();
+            }
+            $this->watch->log_stop($this->is_live, $this->log);
+            $this->remove_tmp_dir(); // Last, because it is slow.
         });
+    }
+
+    /** Start the clock again, with at least 300 seconds. */
+    private function renew_time_limit(): void {
+        $limit = (int) ini_get('max_execution_time');
+        if ($limit > 0 && function_exists('set_time_limit')) {
+            @set_time_limit(max(300, $limit));
+        }
     }
 
     /* ═══════════════════ Paths ═══════════════════ */
@@ -601,6 +700,13 @@ class GHPullDeploy_Deployer {
                 $this->safe_remove_tmp($dir);
                 $this->add_log('Removed the download folder of an earlier deploy: ' . basename($dir));
             }
+        }
+    }
+
+    private function remove_tmp_dir(): void {
+        if ($this->tmp_dir !== null) {
+            $this->safe_remove_tmp($this->tmp_dir);
+            $this->tmp_dir = null;
         }
     }
 
