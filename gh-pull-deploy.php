@@ -3,7 +3,7 @@
  * Plugin Name:       GH Pull Deploy
  * Plugin URI:        https://github.com/KhizarJamshaidIqbal/niagara-blog-custom
  * Description:       Pulls one or more GitHub repositories on push (via webhook) or on demand, and syncs configurable folder mappings into wp-content. Generic — works for any WP site that wants GitOps-style auto-deploy.
- * Version:           0.6.0
+ * Version:           0.7.0
  * Requires at least: 6.5
  * Requires PHP:      8.1
  * Author:            Dreamland Adventure Tourism
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('GHPD_VERSION', '0.6.0');
+define('GHPD_VERSION', '0.7.0');
 define('GHPD_FILE', __FILE__);
 define('GHPD_DIR', plugin_dir_path(__FILE__));
 define('GHPD_URL', plugin_dir_url(__FILE__));
@@ -27,17 +27,20 @@ define('GHPD_SOURCES_KEY',       'ghpd_sources');
 define('GHPD_LOG_KEY',           'ghpd_log');
 define('GHPD_DEPLOY_LOCK_KEY',   'ghpd_running');
 define('GHPD_MIGRATED_V2_KEY',   'ghpd_migrated_v2');
+define('GHPD_SWAP_KEY',          'ghpd_swap_watch');
 
 // Legacy keys (read during migration only).
 define('GHPD_OPTION_KEY',         'ghpd_settings');
 define('GHPD_WEBHOOK_SECRET_KEY', 'ghpd_webhook_secret');
 define('GHPD_MIGRATED_FLAG_KEY',  'ghpd_migrated_from_niagara');
 
+require_once GHPD_DIR . 'includes/class-swap.php';
 require_once GHPD_DIR . 'includes/class-deployer.php';
 require_once GHPD_DIR . 'includes/class-admin.php';
 require_once GHPD_DIR . 'includes/class-webhook.php';
 
 add_action('plugins_loaded', function () {
+    GHPullDeploy_Swap::heal_after_stop();
     GHPullDeploy_Migration::maybe_run();
     GHPullDeploy_Migration::maybe_migrate_v2();
     if (is_admin()) {

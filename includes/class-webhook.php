@@ -127,7 +127,14 @@ class GHPullDeploy_Webhook {
             }
 
             $deployer = new GHPullDeploy_Deployer();
-            $result   = $deployer->deploy($repo, $branch, $token, $mappings);
+            $result   = $deployer->deploy($repo, $branch, $token, $mappings, '', !empty($source['allow_delete_first']));
+
+            // Another deploy (a manual one, or another source) has the folder. Without a second
+            // try this push would never go live.
+            if (!empty($result['busy']) && !wp_next_scheduled('ghpd_run_webhook_deploy', [$source_id])) {
+                wp_schedule_single_event(time() + MINUTE_IN_SECONDS, 'ghpd_run_webhook_deploy', [$source_id]);
+                $result['message'] .= ' Trying again in one minute.';
+            }
 
             $log = (array) get_option(GHPD_LOG_KEY, []);
             $log[] = [

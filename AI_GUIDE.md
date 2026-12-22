@@ -48,7 +48,10 @@ The plugin **pulls** from GitHub. It does not need any inbound SSH/FTP credentia
 │  - download zipball with PAT     │
 │  - extract zip                   │
 │  - foreach mapping:              │
-│      copy repo_path → wp_path    │
+│      copy next to the live folder│
+│      check the copy              │
+│      swap by two renames         │
+│  - any error: put all back       │
 │  - cleanup tmp dir               │
 │  - append result to log          │
 └────────┬─────────────────────────┘
@@ -70,6 +73,21 @@ All configuration lives in `wp_options`. There are NO hardcoded paths. Everythin
 | `ghpd_log` | array | Last 50 deploy attempts: `{time, success, message, commit, log[]}` |
 | `ghpd_running` | transient (TTL 5 min) | Concurrency lock — prevents overlapping deploys |
 | `ghpd_migrated_from_niagara` | timestamp | Set after one-shot migration runs (idempotency flag) |
+
+Each source also has `allow_delete_first` (box "Delete first", off by default). `ghpd_swap_watch` holds the folders of a deploy that is running; it is empty at all other times.
+
+### What a deploy does with a folder
+
+For `plugins/my-plugin` everything happens in `plugins/.ghpd/my-plugin/`:
+
+| Name | What it is |
+|---|---|
+| `lock` | Held while a deploy works on this folder. It stays there; the system frees it when PHP ends. |
+| `new-<time>-<id>` | The new version while it is copied and checked. |
+| `old-<time>-<id>` | The former live folder during the swap. If you see it while `plugins/my-plugin` is missing, a run was stopped: the next page request or deploy puts it back. |
+| `kept-<time>-<id>` | The release before. Removed when the next deploy has succeeded. To go back by hand, rename the live folder away and this one to `my-plugin`; "Redeploy" does the same from GitHub. |
+
+`.ghpd/` can be deleted by hand while no deploy runs and the live folder is there.
 
 ### What a "mapping" is
 
@@ -106,7 +124,7 @@ Required flag: tick it if a missing source folder should fail the deploy. Untick
 
 2. **Get the plugin zip**:
    - From this repo: download `deployer/gh-pull-deploy.zip`
-   - Or build locally: `cd deployer && zip -r gh-pull-deploy.zip gh-pull-deploy/`
+   - Or build locally: `cd deployer && zip -r gh-pull-deploy.zip gh-pull-deploy/ -x '*/.git/*' '*/tests/*' '*/phpunit.xml.dist'`
 
 3. **Install on WordPress**:
    - WP admin → Plugins → Add New → Upload Plugin
@@ -158,6 +176,9 @@ Required flag: tick it if a missing source folder should fail the deploy. Untick
 | FAIL with "404" | Repo name or branch wrong | Check `owner/repo` and branch in settings |
 | FAIL with "Mapping #N source missing" | repo_path doesn't exist in the pushed code | Check the path; either fix in repo or untick "Required" |
 | FAIL with "path safety check failed" | wp_path tries to escape `wp-content/` | Don't use `..`, don't use absolute paths; keep wp_path inside `wp-content/` |
+| FAIL with "folders cannot be swapped on this host" | The host refuses to rename that folder: no write permission in the parent, the folder is a link or a mount, or a file in it is locked | The live version was not changed. Fix the permission or try again. Only if it never works: tick "Delete first" for this source. The site then runs without that folder while it is copied |
+| FAIL with "The new version was refused" or "The staged copy was refused" | A check failed: main plugin file missing, renamed or not valid PHP, no files, or a file that did not arrive (disk full) | The live version was not changed. Fix the code, or free disk space, and deploy again |
+| FAIL with "Another deploy is working on ..." | Two deploys at the same time | A webhook deploy tries again by itself after one minute. A manual one: wait and click again |
 | Plugin activates but no admin menu | Multisite or capability issue | Ensure user has `manage_options` |
 | Deploy works but site shows old content | LiteSpeed/Cloudflare cache | Purge cache; for theme CSS append `?ver=$(date +%s)` to `wp_enqueue_style` |
 
@@ -217,6 +238,7 @@ If a project needs functionality the plugin doesn't expose, here's where to make
 
 | Need | Where |
 |---|---|
+| How a folder is replaced, checked and put back | `class-swap.php` |
 | Different webhook URL | `class-webhook.php::handle_request()` query-var check |
 | Add support for GitLab/Bitbucket | New `class-webhook.php` for the new provider's signature scheme; update `download_zipball()` for their archive endpoint |
 | Send Slack/email notification on deploy | `class-webhook.php::run_async_deploy()` — append a `wp_remote_post` to your webhook URL after the log update |
@@ -240,7 +262,8 @@ To keep the surface small and the failure modes obvious, the following are inten
 ## 9. Maintenance
 
 - Each major change to plugin internals: bump version in `gh-pull-deploy.php`, `readme.txt`, and changelog.
-- Re-zip with `cd deployer && zip -r gh-pull-deploy.zip gh-pull-deploy/`.
+- Run the tests with any PHPUnit 10 (no WordPress needed): `phpunit` in the plugin folder.
+- Re-zip with `cd deployer && zip -r gh-pull-deploy.zip gh-pull-deploy/ -x '*/.git/*' '*/tests/*' '*/phpunit.xml.dist'`.
 - Re-upload via WP admin → Plugins → Add New → Upload Plugin → Replace current with uploaded.
 - Or via SFTP/SSH: `pscp -r gh-pull-deploy/* user@host:.../wp-content/plugins/gh-pull-deploy/`, then in WP admin Plugins page click Deactivate then Activate to re-bootstrap.
 

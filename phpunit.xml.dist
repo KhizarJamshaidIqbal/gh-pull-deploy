@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="https://schema.phpunit.de/10.5/phpunit.xsd"
+         bootstrap="tests/bootstrap.php" cacheResult="false" colors="false"
+         failOnWarning="true" failOnRisky="true" beStrictAboutOutputDuringTests="true">
+    <testsuites>
+        <testsuite name="GH Pull Deploy">
+            <directory>tests</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>

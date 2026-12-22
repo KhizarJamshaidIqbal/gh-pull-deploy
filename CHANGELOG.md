@@ -7,6 +7,29 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ---
 
+## [0.7.0] — 2026-12-23
+
+### Changed
+
+- **A deploy no longer deletes the live folder first.** Until now it deleted the live folder and then copied the new one, so the site ran without that plugin or theme for as long as the copy took, and a copy that failed half way left it broken. Now the new version is copied to a staging folder beside the live one, checked, and put in place with two renames (`GHPullDeploy_Swap`, `includes/class-swap.php`).
+- Checks before the swap: not empty; the same files with the same sizes as in the repository; for plugins, the main file is there (for an active plugin, the very file WordPress has as active) and it is valid PHP (`token_get_all`); for themes, `style.css` is there and `functions.php` is valid PHP. If one fails, the deploy fails and the live version stays.
+- All mappings of a deploy go live together or not at all: when a later mapping fails, the earlier ones get their former version back. A required source that is missing in the repository now stops the deploy before any folder changes.
+- The release before is kept in `.ghpd/<folder>/kept-…` beside the live folder until the next deploy has succeeded. **Disk space:** a deploy needs room for the download, the staged copy and that kept release. The folder is closed for the web (`.htaccess`), and WordPress does not list it.
+
+### Added
+
+- **Repair after a stopped run.** When PHP was stopped between the two renames, the former version is put back by the shutdown handler, else by the next page request, else by the next deploy. Leftovers of stopped runs are removed; only names this plugin made itself, inside its own folder, are ever deleted.
+- **One deploy at a time per folder**, with a lock file that the system frees when the process ends. The second deploy stops before it downloads anything. A webhook deploy that meets a running one is queued again one minute later. `deploy()` returns `busy` for this.
+- **"Delete first"** per source (`allow_delete_first`, off by default). When a host cannot rename the folder, the deploy log says so and why. The old way (delete, then copy) is used only if this box is ticked; else the deploy fails and the live version stays.
+- Tests (`phpunit.xml.dist`, `tests/`): plain PHPUnit with real folders and stand-ins for the WordPress functions, without WordPress and without network. Leave `tests/` and `phpunit.xml.dist` out of the zip.
+
+### Compatibility
+
+- Nothing to set up and no migration. Sources, tokens, webhook URLs and secrets, mappings and log rows of 0.6.0 work as before, and so does the first deploy of a new folder.
+- A new version that would break an active plugin (main file missing, renamed or not valid PHP) is now refused. Before, it went live.
+
+---
+
 ## [0.6.0] — 2026-05-30
 
 ### Added

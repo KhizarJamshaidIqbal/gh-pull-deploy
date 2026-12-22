@@ -3,7 +3,7 @@ Tags: deploy, github, webhook, sync, gitops
 Requires at least: 6.5
 Tested up to: 6.9
 Requires PHP: 8.1
-Stable tag: 0.6.0
+Stable tag: 0.7.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -11,7 +11,7 @@ Pulls a GitHub repository on push (via webhook) or on demand and syncs configura
 
 == Description ==
 
-Generic GitOps-style deploy plugin for WordPress. Configure a source GitHub repository, a Personal Access Token with read access, and one or more `repo_path -> wp_path` mappings. Pushes to the watched branch fire a webhook -> plugin verifies HMAC signature -> pulls the zipball -> extracts and copies each mapping into `wp-content/`.
+Generic GitOps-style deploy plugin for WordPress. Configure a source GitHub repository, a Personal Access Token with read access, and one or more `repo_path -> wp_path` mappings. Pushes to the watched branch fire a webhook -> plugin verifies HMAC signature -> pulls the zipball -> extracts it, copies each mapping next to the live folder, checks the copy and swaps the two folders.
 
 Security model:
 
@@ -19,7 +19,8 @@ Security model:
 * Webhook payloads must carry a valid `X-Hub-Signature-256` header. Invalid or missing signatures are rejected (HTTP 403).
 * Path-traversal (`..`) in any mapping is rejected.
 * Every destination is checked with `realpath()` against `WP_CONTENT_DIR` -- writes outside `wp-content/` cannot happen.
-* Async deploys are guarded by a 5-minute transient lock to prevent concurrent runs.
+* Only one deploy at a time works on a folder (a lock file that the system frees when PHP ends). Webhook jobs also hold a 5-minute lock per source.
+* A live folder is replaced by renaming, after the new copy was checked. A failed deploy leaves the former version live.
 
 See `AI_GUIDE.md` inside the plugin folder for a comprehensive setup walkthrough including an AI prompt template.
 
@@ -44,6 +45,15 @@ For sites where SSH key auth is blocked at the host level, this plugin avoids ne
 Encrypted in `wp_options` via AES-256-CBC keyed by `wp_salt('auth')`. The salt itself lives in `wp-config.php` so a DB-only attacker cannot decrypt without separately compromising the filesystem.
 
 == Changelog ==
+
+= 0.7.0 =
+* Changed: a deploy no longer deletes the live folder and then copies the new one. It copies the new version next to the live folder, checks it, and swaps the two folders by renaming. Before, a site ran without the plugin for as long as the copy took, and a copy that failed left it broken.
+* Checks before the swap: the folder is not empty, every file arrived with the right size, the main plugin file is there and is valid PHP. When a check fails, the live version stays.
+* When something fails after the swap started, the former version is put back, for all mappings of that deploy. This also works when PHP was stopped in the middle: the next page request or the next deploy repairs it.
+* The release before is kept in `.ghpd/` beside the live folder until the next deploy has succeeded. Allow disk space for it.
+* Two deploys at the same time no longer mix their files. The second one stops, and a webhook deploy tries again one minute later.
+* New box "Delete first" per source, off by default: only for hosts that cannot rename folders, it allows the old way. The deploy log says when this is the case.
+* Nothing to set up. Existing sources, tokens, webhooks and mappings work as before.
 
 = 0.6.0 =
 * Added: "Browse commits" panel on each ready source. It lists the most recent commits on the source's branch (fetched live from GitHub, including commits that were never auto-deployed) and lets you deploy any of them to the live site with one click.

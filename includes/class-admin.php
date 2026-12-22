@@ -86,6 +86,8 @@ final class GHPullDeploy_Admin {
                 $s['webhook_secret'] = bin2hex(random_bytes(24));
             }
 
+            $s['allow_delete_first'] = !empty($raw['allow_delete_first']);
+
             $s['mappings'] = [];
             if (!empty($raw['mappings']) && is_array($raw['mappings'])) {
                 foreach ($raw['mappings'] as $row) {
@@ -146,7 +148,7 @@ final class GHPullDeploy_Admin {
             exit;
         }
         $deployer = new GHPullDeploy_Deployer();
-        $result = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings);
+        $result = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings, '', !empty($source['allow_delete_first']));
         $log = (array) get_option(GHPD_LOG_KEY, []);
         $log[] = [
             'time' => current_time('mysql'), 'success' => (bool) $result['success'],
@@ -194,7 +196,7 @@ final class GHPullDeploy_Admin {
         }
 
         $deployer = new GHPullDeploy_Deployer();
-        $result   = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings, $commit);
+        $result   = $deployer->deploy((string) $source['repo'], (string) ($source['branch'] ?? 'main'), $token, $mappings, $commit, !empty($source['allow_delete_first']));
 
         $log = (array) get_option(GHPD_LOG_KEY, []);
         $log[] = [
@@ -329,6 +331,11 @@ final class GHPullDeploy_Admin {
                                 <span class="dashicons <?php echo $token_set ? 'dashicons-lock' : 'dashicons-unlock'; ?>"></span>
                                 <?php echo $token_set ? esc_html__('Encrypted token saved', 'gh-pull-deploy') : esc_html__('No token set', 'gh-pull-deploy'); ?>
                             </div>
+                        </div>
+
+                        <span class="ghpd-field-label"><?php esc_html_e('Delete first', 'gh-pull-deploy'); ?></span>
+                        <div class="ghpd-field-value">
+                            <label style="display:block;max-width:460px;padding-top:6px;font-size:12px;"><input type="checkbox" name="<?php echo $ns; ?>[allow_delete_first]" value="1" <?php checked(!empty($source['allow_delete_first'])); ?>/> <?php esc_html_e('Only when this host cannot rename folders: delete the live folder, then copy the new one. The site runs without that folder until the copy ends. Leave this off unless a failed deploy tells you to use it.', 'gh-pull-deploy'); ?></label>
                         </div>
                     </div>
 
@@ -796,7 +803,7 @@ a.ghpd-commit:hover{color:var(--ghpd-blue);border-color:var(--ghpd-blue)}
     }
 
     private function source_defaults(): array {
-        return ['id'=>'','label'=>'','repo'=>'','branch'=>'main','token'=>'','mappings'=>[],'webhook_secret'=>''];
+        return ['id'=>'','label'=>'','repo'=>'','branch'=>'main','token'=>'','mappings'=>[],'webhook_secret'=>'','allow_delete_first'=>false];
     }
 
     private function encrypt(string $plain): string {
