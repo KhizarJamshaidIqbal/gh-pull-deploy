@@ -14,6 +14,9 @@ if (!defined('ABSPATH')) {
 
 final class GHPullDeploy_Admin {
 
+    /** @var array<string, string> source ID => a new webhook secret, to be let through by sanitize_sources() */
+    private array $new_secrets = [];
+
     public function __construct() {
         add_action('admin_menu', [$this, 'register_menu']);
         add_action('admin_init', [$this, 'register_settings']);
@@ -21,6 +24,7 @@ final class GHPullDeploy_Admin {
         add_action('admin_post_ghpd_redeploy',     [$this, 'handle_redeploy']);
         add_action('admin_post_ghpd_add_source',   [$this, 'handle_add_source']);
         add_action('admin_post_ghpd_delete_source', [$this, 'handle_delete_source']);
+        add_action('admin_post_ghpd_new_secret',   [$this, 'handle_new_secret']);
         add_action('wp_ajax_ghpd_list_commits',    [$this, 'handle_list_commits']);
     }
 
@@ -81,7 +85,7 @@ final class GHPullDeploy_Admin {
                 $s['token'] = $old['token'];
             }
 
-            $s['webhook_secret'] = $old['webhook_secret'];
+            $s['webhook_secret'] = $this->new_secrets[$id] ?? $old['webhook_secret'];
             if (empty($s['webhook_secret'])) {
                 $s['webhook_secret'] = bin2hex(random_bytes(24));
             }
@@ -111,12 +115,14 @@ final class GHPullDeploy_Admin {
         if (!current_user_can('manage_options')) wp_die('Unauthorized');
         check_admin_referer('ghpd_add_source');
         $sources = $this->get_sources();
+        $id      = wp_generate_password(8, false);
         $sources[] = [
-            'id' => wp_generate_password(8, false), 'label' => '', 'repo' => '', 'branch' => 'main',
+            'id' => $id, 'label' => '', 'repo' => '', 'branch' => 'main',
             'token' => '', 'mappings' => [['repo_path' => '', 'wp_path' => '', 'required' => true]],
             'webhook_secret' => bin2hex(random_bytes(24)),
         ];
         update_option(GHPD_SOURCES_KEY, $sources, false);
+        $this->show_secret_once($id);
         wp_safe_redirect(add_query_arg(['page' => 'gh-pull-deploy', 'added' => '1'], admin_url('tools.php')));
         exit;
     }
@@ -128,8 +134,48 @@ final class GHPullDeploy_Admin {
         if ($del_id === '') wp_die('Missing source_id');
         $sources = array_values(array_filter($this->get_sources(), fn($s) => ($s['id'] ?? '') !== $del_id));
         update_option(GHPD_SOURCES_KEY, $sources, false);
+        GHPullDeploy_Central::forget_source($del_id);
         wp_safe_redirect(add_query_arg(['page' => 'gh-pull-deploy', 'deleted' => '1'], admin_url('tools.php')));
         exit;
+    }
+
+    public function handle_new_secret(): void {
+        if (!current_user_can('manage_options')) wp_die('Unauthorized');
+        check_admin_referer('ghpd_new_secret');
+        $is_made = $this->replace_secret(sanitize_text_field($_POST['source_id'] ?? ''));
+        wp_safe_redirect(add_query_arg(['page' => 'gh-pull-deploy'] + ($is_made ? ['new_secret' => '1'] : ['deploy_error' => 'source_not_found']), admin_url('tools.php')));
+        exit;
+    }
+
+    /** From now on only the new secret opens the webhook of this source. */
+    public function replace_secret(string $source_id): bool {
+        if ($this->find_source($source_id) === null) {
+            return false;
+        }
+        $this->new_secrets = [$source_id => bin2hex(random_bytes(24))];
+        $sources = array_map(
+            fn(array $s) => ($s['id'] ?? '') === $source_id ? ['webhook_secret' => $this->new_secrets[$source_id]] + $s : $s,
+            $this->get_sources()
+        );
+        update_option(GHPD_SOURCES_KEY, $sources, false);
+        $this->new_secrets = [];
+        $this->show_secret_once($source_id);
+        return true;
+    }
+
+    /** Only the source ID is noted, not the secret. */
+    private function show_secret_once(string $source_id): void {
+        set_transient('ghpd_show_secret_' . get_current_user_id(), $source_id, 5 * MINUTE_IN_SECONDS);
+    }
+
+    /** The source whose new secret this user has not seen yet, or ''. */
+    private function take_secret_to_show(): string {
+        $key = 'ghpd_show_secret_' . get_current_user_id();
+        $id  = (string) get_transient($key);
+        if ($id !== '') {
+            delete_transient($key);
+        }
+        return $id;
     }
 
     public function handle_deploy(): void {
@@ -256,6 +302,7 @@ final class GHPullDeploy_Admin {
         $log         = (array) get_option(GHPD_LOG_KEY, []);
         $webhook_url = home_url('/?ghpd=webhook');
         $admin_post  = esc_url(admin_url('admin-post.php'));
+        $show_secret = $this->take_secret_to_show();
         ?>
         <div class="wrap ghpd-wrap">
         <?php $this->render_styles(); ?>
@@ -289,7 +336,7 @@ final class GHPullDeploy_Admin {
                 $ns        = esc_attr(GHPD_SOURCES_KEY) . '[' . $idx . ']';
                 $token_set = !empty($source['token']);
                 $mappings  = (array) ($source['mappings'] ?? []);
-                $secret    = (string) ($source['webhook_secret'] ?? '');
+                $secret    = $show_secret === (string) $source['id'] ? (string) ($source['webhook_secret'] ?? '') : '';
                 $is_ready  = $token_set && !empty($source['repo']) && !empty($mappings);
                 $status    = $is_ready ? 'ok' : ($token_set ? 'warn' : 'err');
                 $is_new    = empty($source['repo']);
@@ -362,7 +409,7 @@ final class GHPullDeploy_Admin {
                     </table>
                     <button type="button" class="ghpd-btn-add-mapping ghpd-add-mapping-btn" data-ns="<?php echo esc_attr($ns); ?>"><span class="dashicons dashicons-plus-alt2"></span> <?php esc_html_e('Add mapping', 'gh-pull-deploy'); ?></button>
 
-                    <details class="ghpd-webhook-panel">
+                    <details class="ghpd-webhook-panel"<?php echo $secret !== '' ? ' open' : ''; ?>>
                         <summary class="ghpd-webhook-summary"><span class="dashicons dashicons-admin-links"></span> <?php esc_html_e('Webhook setup', 'gh-pull-deploy'); ?> <span class="dashicons dashicons-arrow-down-alt2 ghpd-wh-chevron"></span></summary>
                         <div class="ghpd-webhook-body">
                             <div class="ghpd-copy-row">
@@ -372,9 +419,17 @@ final class GHPullDeploy_Admin {
                             </div>
                             <div class="ghpd-copy-row">
                                 <label><?php esc_html_e('Secret', 'gh-pull-deploy'); ?></label>
+                                <?php if ($secret !== '') : ?>
                                 <input type="text" readonly value="<?php echo esc_attr($secret); ?>" onclick="this.select();"/>
                                 <button type="button" class="ghpd-btn-copy" data-copy="<?php echo esc_attr($secret); ?>"><span class="dashicons dashicons-clipboard"></span> <span>Copy</span></button>
+                                <?php else : ?>
+                                <span><?php esc_html_e('Saved, not shown', 'gh-pull-deploy'); ?></span>
+                                <button type="submit" form="ghpd-secret-<?php echo $sid; ?>" class="ghpd-btn-copy"><span class="dashicons dashicons-update"></span> <span><?php esc_html_e('Make a new secret', 'gh-pull-deploy'); ?></span></button>
+                                <?php endif; ?>
                             </div>
+                            <?php if ($secret !== '') : ?>
+                            <p class="ghpd-webhook-hint"><?php esc_html_e('Copy the secret now. It is shown only this once.', 'gh-pull-deploy'); ?></p>
+                            <?php endif; ?>
                             <p class="ghpd-webhook-hint"><code>application/json</code> &mdash; Just the push event &mdash; <a href="https://github.com/<?php echo esc_attr($source['repo'] ?: 'OWNER/REPO'); ?>/settings/hooks/new" target="_blank" rel="noreferrer"><?php esc_html_e('Open GitHub', 'gh-pull-deploy'); ?> <span class="dashicons dashicons-external"></span></a></p>
                         </div>
                     </details>
@@ -419,8 +474,13 @@ final class GHPullDeploy_Admin {
                 <input type="hidden" name="source_id" value="<?php echo $sid_ext; ?>"/>
                 <?php wp_nonce_field('ghpd_deploy'); ?>
             </form>
-            <?php endif;
-            if (count($sources) > 1) : ?>
+            <?php endif; ?>
+            <form id="ghpd-secret-<?php echo $sid_ext; ?>" method="post" action="<?php echo $admin_post; ?>" class="ghpd-secret-form" style="display:none;">
+                <input type="hidden" name="action" value="ghpd_new_secret"/>
+                <input type="hidden" name="source_id" value="<?php echo $sid_ext; ?>"/>
+                <?php wp_nonce_field('ghpd_new_secret'); ?>
+            </form>
+            <?php if (count($sources) > 1) : ?>
             <form id="ghpd-delete-<?php echo $sid_ext; ?>" method="post" action="<?php echo $admin_post; ?>" class="ghpd-delete-form" style="display:none;">
                 <input type="hidden" name="action" value="ghpd_delete_source"/>
                 <input type="hidden" name="source_id" value="<?php echo $sid_ext; ?>"/>
@@ -565,6 +625,9 @@ final class GHPullDeploy_Admin {
         }
         if (isset($_GET['added'])) {
             echo '<div class="notice notice-success is-dismissible"><p>' . esc_html__('Source added.', 'gh-pull-deploy') . '</p></div>';
+        }
+        if (isset($_GET['new_secret'])) {
+            echo '<div class="notice notice-warning is-dismissible"><p><strong>' . esc_html__('New webhook secret made.', 'gh-pull-deploy') . '</strong> ' . esc_html__('Put it in the webhook on GitHub (and in CSM Central) now. Until then pushes are refused here.', 'gh-pull-deploy') . '</p></div>';
         }
         if (isset($_GET['deleted'])) {
             echo '<div class="notice notice-success is-dismissible"><p>' . esc_html__('Source deleted.', 'gh-pull-deploy') . '</p></div>';
@@ -781,6 +844,7 @@ a.ghpd-commit:hover{color:var(--ghpd-blue);border-color:var(--ghpd-blue)}
     });});
     document.querySelectorAll('.ghpd-deploy-form').forEach(function(f){f.addEventListener('submit',function(){var b=document.querySelector('.ghpd-btn-deploy[form="'+f.id+'"]');if(b)b.classList.add('deploying');});});
     document.querySelectorAll('.ghpd-delete-form').forEach(function(f){f.addEventListener('submit',function(e){if(!window.confirm('Delete this source? Cannot be undone.'))e.preventDefault();});});
+    document.querySelectorAll('.ghpd-secret-form').forEach(function(f){f.addEventListener('submit',function(e){if(!window.confirm('Make a new webhook secret?\n\nThe old one stops working at once. Pushes are refused until the new one is saved in the webhook on GitHub.'))e.preventDefault();});});
     document.querySelectorAll('.ghpd-redeploy-form').forEach(function(f){f.addEventListener('submit',function(e){
         var sha=f.dataset.sha||'this commit';
         if(!window.confirm('Deploy commit '+sha+' to the live site?\n\nThis overwrites the current files for this source’s mapped paths with that commit’s version. GitHub is not changed, and you can deploy the latest again anytime.')){e.preventDefault();return;}

@@ -7,6 +7,29 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ---
 
+## [0.8.0] — 2026-12-23
+
+### Added
+
+- **Deploy messages of CSM Central** (`GHPullDeploy_Central`, `includes/class-central.php`). A signed message can name the exact commit to deploy. It comes to the same webhook address with the same signature, as one member `ghpd` in the body. **Off** until `wp-config.php` has a usable `CSM_CENTRAL_PUBLIC_KEY`. That key only switches the messages on: version 1 of the message is signed with the webhook secret of the source, not with the key.
+- **An old message is refused.** Each message has a number that must be higher than the last one of that source. The number is claimed in one SQL statement and lives in its own option row (`ghpd_seq_<source>`), so saving the settings does not reset it. Messages that are expired, for another store, repository or branch, or not well formed are refused too, and none of them ever falls back to "deploy the newest commit".
+- **A named commit is deployed exactly or not at all.** The deploy stops before the first live file changes when GitHub does not confirm the commit, when the zip is another commit, or when the version of a plugin or theme would go down. "Deploy", "Redeploy" and a GitHub push have no such version check.
+- A named deploy that was stopped by the system is tried once more with the same commit.
+- **"Make a new secret"** per source. The old secret stops working at once.
+
+### Changed
+
+- **The webhook secret is no longer on the admin page.** It is shown once, right after a source was added or a new secret was made.
+- **A message that arrives during a running deploy is kept.** Until now it was answered 202 and dropped, so a push during a deploy could stay undeployed until the next push. Now it is deployed about one minute later. This is also so for a plain GitHub push.
+- After a deploy the list of WordPress events is read again, so that a job queued meanwhile is not wiped out by the old copy in memory.
+
+### Compatibility
+
+- Without `CSM_CENTRAL_PUBLIC_KEY` a GitHub push is checked, answered, queued and deployed as in 0.7.0, except for the kept push above. Nothing to set up, no migration.
+- Before going back to 0.7.0 or older, remove the store from the rollouts of CSM Central. Those versions ignore its messages.
+
+---
+
 ## [0.7.0] — 2026-12-23
 
 ### Changed

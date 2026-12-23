@@ -26,6 +26,7 @@ abstract class GHPD_Deploy_Test_Case extends PHPUnit\Framework\TestCase {
         mkdir(WP_CONTENT_DIR . '/uploads');
         mkdir(WP_CONTENT_DIR . '/themes');
         $GLOBALS['wp_filesystem'] = new Fake_Filesystem();
+        $GLOBALS['wpdb']          = new Fake_Wpdb();
         $GLOBALS['ghpd_test']     = ['events' => [], 'forgotten' => [], 'actions' => $GLOBALS['ghpd_test']['actions'] ?? []];
     }
 

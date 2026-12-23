@@ -25,22 +25,30 @@ class GHPullDeploy_Webhook {
             return;
         }
 
-        header('Content-Type: text/plain; charset=utf-8');
-
         if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
             self::respond(405, 'POST only');
         }
 
-        $payload = file_get_contents('php://input');
-        if ($payload === false || $payload === '') {
-            self::respond(400, 'Empty payload');
+        self::respond(...self::answer(
+            (string) file_get_contents('php://input'),
+            (string) ($_SERVER['HTTP_X_HUB_SIGNATURE_256'] ?? ''),
+            (string) ($_SERVER['HTTP_X_GITHUB_EVENT'] ?? '')
+        ));
+    }
+
+    /**
+     * Check a message, queue its deploy and say what to reply.
+     *
+     * @return array{0: int, 1: string|array} status and body; an array is sent as JSON
+     */
+    public static function answer(string $payload, string $signature_header, string $event): array {
+        if ($payload === '') {
+            return [400, 'Empty payload'];
         }
 
-        $signature_header = $_SERVER['HTTP_X_HUB_SIGNATURE_256'] ?? '';
         $sources = self::get_sources();
-
         if (empty($sources)) {
-            self::respond(503, 'No sources configured');
+            return [503, 'No sources configured'];
         }
 
         $matched_source = null;
@@ -57,41 +65,55 @@ class GHPullDeploy_Webhook {
         }
 
         if ($matched_source === null) {
-            self::respond(403, 'Signature mismatch (no source matched)');
+            return GHPullDeploy_Central::bad_signature($payload) ?? [403, 'Signature mismatch (no source matched)'];
         }
 
         $data = json_decode($payload, true);
         if (!is_array($data)) {
-            self::respond(400, 'Invalid JSON');
+            return [400, 'Invalid JSON'];
         }
 
-        if (isset($_SERVER['HTTP_X_GITHUB_EVENT']) && $_SERVER['HTTP_X_GITHUB_EVENT'] === 'ping') {
-            self::respond(200, 'pong — matched source: ' . ($matched_source['label'] ?? $matched_source['id']));
+        // Before the checks of a GitHub push: such a message must never end as "deploy the newest commit".
+        if (array_key_exists('ghpd', $data)) {
+            $reply = GHPullDeploy_Central::receive($data['ghpd'], $matched_source, strlen($payload));
+            if ($reply[0] === 202) {
+                spawn_cron();
+            }
+            return $reply;
+        }
+
+        if ($event === 'ping') {
+            return [200, 'pong — matched source: ' . ($matched_source['label'] ?? $matched_source['id'])];
         }
 
         $watch_branch = (string) ($matched_source['branch'] ?? 'main');
         $expected_ref = 'refs/heads/' . $watch_branch;
         if (($data['ref'] ?? '') !== $expected_ref) {
-            self::respond(200, 'Ignored: ref ' . ($data['ref'] ?? 'missing') . ' does not match ' . $watch_branch);
+            return [200, 'Ignored: ref ' . ($data['ref'] ?? 'missing') . ' does not match ' . $watch_branch];
         }
 
-        $source_id = (string) $matched_source['id'];
-        $lock_key = GHPD_DEPLOY_LOCK_KEY . '_' . $source_id;
-        if (get_transient($lock_key)) {
-            self::respond(202, 'Deploy already running for ' . ($matched_source['label'] ?? $source_id));
-        }
-
+        $source_id  = (string) $matched_source['id'];
+        $label      = $matched_source['label'] ?? $source_id;
+        $is_running = (bool) get_transient(GHPD_DEPLOY_LOCK_KEY . '_' . $source_id);
         if (!wp_next_scheduled('ghpd_run_webhook_deploy', [$source_id])) {
-            wp_schedule_single_event(time(), 'ghpd_run_webhook_deploy', [$source_id]);
+            // The running deploy may have downloaded the code before this push.
+            wp_schedule_single_event(time() + ($is_running ? MINUTE_IN_SECONDS : 0), 'ghpd_run_webhook_deploy', [$source_id]);
+        }
+        if ($is_running) {
+            return [202, "Deploy already running for {$label}. This push is kept and deployed after it."];
         }
         spawn_cron();
 
         $commit = substr((string) ($data['after'] ?? 'unknown'), 0, 12);
-        self::respond(202, 'Deploy queued for ' . ($matched_source['label'] ?? $source_id) . ' commit ' . $commit);
+        return [202, "Deploy queued for {$label} commit {$commit}"];
     }
 
-    /** @param bool $is_second_try The first try was stopped by the system; it is not tried a third time. */
-    public static function run_async_deploy(string $source_id = '', bool $is_second_try = false): void {
+    /**
+     * @param bool       $is_second_try The first try was stopped by the system; it is not tried a third time.
+     * @param array|null $target        What CSM Central named (commit, version, id, repo, branch). Null: the newest commit.
+     * @return array|null the result of the deployer; null when no deploy was started or it threw
+     */
+    public static function run_async_deploy(string $source_id = '', bool $is_second_try = false, ?array $target = null): ?array {
         $sources = self::get_sources();
 
         // Legacy: empty source_id → deploy first source (backward compat).
@@ -109,8 +131,15 @@ class GHPullDeploy_Webhook {
 
         if ($source === null) {
             self::log_failure("Webhook deploy: source '{$source_id}' not found.", $source_id);
-            return;
+            return null;
         }
+        if ($target !== null && !GHPullDeploy_Central::is_for_source($target, $source)) {
+            self::log_failure('CSM Central: not deployed, because the repository or branch of this source was changed.', $source_id);
+            return null;
+        }
+
+        $hook   = $target === null ? 'ghpd_run_webhook_deploy' : GHPullDeploy_Central::JOB;
+        $origin = $target === null ? 'webhook: ' : "CSM Central {$target['version']} {$target['id']}: ";
 
         $lock_key = GHPD_DEPLOY_LOCK_KEY . '_' . $source_id;
         set_transient($lock_key, time(), 5 * MINUTE_IN_SECONDS);
@@ -124,16 +153,17 @@ class GHPullDeploy_Webhook {
             $token = self::decrypt_token($stored);
             if ($token === '' || $repo === '' || empty($mappings)) {
                 self::log_failure('Webhook deploy: missing config (token/repo/mappings).', $source_id);
-                return;
+                return null;
             }
 
             $deployer = new GHPullDeploy_Deployer();
-            $result   = $deployer->deploy($repo, $branch, $token, $mappings, '', !empty($source['allow_delete_first']), $source_id, !$is_second_try);
+            $result   = $deployer->deploy($repo, $branch, $token, $mappings, $target['commit'] ?? '', !empty($source['allow_delete_first']), $source_id, !$is_second_try, $target !== null);
+            self::read_queue_again();
 
             // Another deploy (a manual one, or another source) has the folder. Without a second
             // try this push would never go live.
-            if (!empty($result['busy']) && !wp_next_scheduled('ghpd_run_webhook_deploy', [$source_id])) {
-                wp_schedule_single_event(time() + MINUTE_IN_SECONDS, 'ghpd_run_webhook_deploy', [$source_id]);
+            if (!empty($result['busy']) && !wp_next_scheduled($hook, [$source_id])) {
+                wp_schedule_single_event(time() + MINUTE_IN_SECONDS, $hook, [$source_id]);
                 $result['message'] .= ' Trying again in one minute.';
             }
 
@@ -141,8 +171,8 @@ class GHPullDeploy_Webhook {
             $log[] = [
                 'time'           => current_time('mysql'),
                 'success'        => (bool) $result['success'],
-                'message'        => 'webhook: ' . (string) $result['message'],
-                'commit'         => $result['commit_sha'] ?? null,
+                'message'        => $origin . (string) $result['message'],
+                'commit'         => $result['commit_sha'] ?? $target['commit'] ?? null,
                 'commit_message' => $result['commit_message'] ?? null,
                 'commit_author'  => $result['commit_author'] ?? null,
                 'repo'           => $repo,
@@ -151,10 +181,22 @@ class GHPullDeploy_Webhook {
                 'label'          => (string) ($source['label'] ?? $repo),
             ];
             update_option(GHPD_LOG_KEY, array_slice($log, -100), false);
+            return $result;
         } catch (Throwable $e) {
             self::log_failure('Webhook deploy threw: ' . $e->getMessage(), $source_id);
+            return null;
         } finally {
             delete_transient($lock_key);
+        }
+    }
+
+    /**
+     * WordPress keeps the list of its events in the memory of each process and writes it back whole.
+     * After a long deploy that copy is old, and would wipe out a job that was queued meanwhile.
+     */
+    private static function read_queue_again(): void {
+        foreach (['alloptions', 'cron'] as $key) {
+            wp_cache_delete($key, 'options');
         }
     }
 
@@ -163,7 +205,7 @@ class GHPullDeploy_Webhook {
         return is_array($sources) ? $sources : [];
     }
 
-    private static function log_failure(string $msg, string $source_id = ''): void {
+    public static function log_failure(string $msg, string $source_id = ''): void {
         $log = (array) get_option(GHPD_LOG_KEY, []);
         $log[] = [
             'time'      => current_time('mysql'),
@@ -198,9 +240,10 @@ class GHPullDeploy_Webhook {
         return $pt === false ? '' : $pt;
     }
 
-    private static function respond(int $status, string $body): void {
+    private static function respond(int $status, string|array $body): void {
         status_header($status);
-        echo $body;
+        header('Content-Type: ' . (is_array($body) ? 'application/json' : 'text/plain') . '; charset=utf-8');
+        echo is_array($body) ? wp_json_encode($body, JSON_UNESCAPED_SLASHES) : $body;
         exit;
     }
 }

@@ -4,7 +4,7 @@
  *
  * One entry per run in the option GHPD_SWAP_KEY, only while that run is not finished:
  *
- *   <run> => [state, repo, label, source_id, queue_again, commit, folders => [path => [outer, live]]]
+ *   <run> => [state, repo, label, source_id, queue_again, hook, commit, folders => [path => [outer, live]]]
  *
  * "live" is null for a folder the run did not swap; else it says whether a former version was live.
  * The option is empty at all other times and autoloaded, so a normal page request pays no query.
@@ -34,13 +34,14 @@ final class GHPullDeploy_Watch {
     /** @var array<string, mixed> */
     private array $record;
 
-    public function __construct(string $run, string $repo, string $source_id, bool $queue_again) {
+    public function __construct(string $run, string $repo, string $source_id, bool $queue_again, string $hook) {
         $this->run    = $run;
         $this->record = [
             'state'       => self::COPY,
             'repo'        => $repo,
             'source_id'   => $source_id,
             'queue_again' => $queue_again,
+            'hook'        => $hook,
             'commit'      => null,
             'folders'     => [],
         ];
@@ -215,8 +216,10 @@ final class GHPullDeploy_Watch {
     /** One more try for a webhook deploy, and only one: a host that always stops it would never end. */
     private static function queue_again(array $record): void {
         $args = [(string) ($record['source_id'] ?? ''), true];
-        if (!empty($record['queue_again']) && !wp_next_scheduled('ghpd_run_webhook_deploy', $args)) {
-            wp_schedule_single_event(time(), 'ghpd_run_webhook_deploy', $args);
+        // A record of 0.7.0 has no hook.
+        $hook = ($record['hook'] ?? '') === GHPullDeploy_Central::JOB ? GHPullDeploy_Central::JOB : 'ghpd_run_webhook_deploy';
+        if (!empty($record['queue_again']) && !wp_next_scheduled($hook, $args)) {
+            wp_schedule_single_event(time(), $hook, $args);
         }
     }
 

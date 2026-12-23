@@ -326,6 +326,22 @@ final class GHPullDeploy_Swap {
         return self::is_plugin_folder($dest) && self::main_files($dir) === [];
     }
 
+    /** The "Version" of the plugin or theme in $dir, which is or will be $dest. Null when it has none. */
+    public static function version(string $dir, string $dest): ?string {
+        $files = match (true) {
+            self::is_plugin_folder($dest) => self::main_files($dir),
+            self::same_path(dirname($dest), WP_CONTENT_DIR . '/themes') => ['style.css'],
+            default => [],
+        };
+        foreach ($files as $name) {
+            $head = is_file("{$dir}/{$name}") ? str_replace("\r", "\n", (string) file_get_contents("{$dir}/{$name}", false, null, 0, 8192)) : '';
+            if (preg_match('/^(?:[ \t]*<\?php)?[ \t\/*#@]*Version:[ \t]*([0-9][\w.+-]*)/mi', $head, $m)) {
+                return $m[1];
+            }
+        }
+        return null;
+    }
+
     /**
      * Every file below a folder with its size.
      *

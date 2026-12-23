@@ -77,6 +77,15 @@ All configuration lives in `wp_options`. There are NO hardcoded paths. Everythin
 
 Each source also has `allow_delete_first` (box "Delete first", off by default). `ghpd_swap_watch` holds one record per deploy that is running (its state and its folders); it is empty at all other times, unless a former version could not be put back yet.
 
+### Deploy messages of CSM Central (off by default)
+
+They work only when `wp-config.php` has the line that CSM reads too: `define('CSM_CENTRAL_PUBLIC_KEY', '<key id>:<base64url>');`. The key is only the switch. The messages are signed with the webhook secret of the source, like a GitHub push.
+
+- Same address, one member `ghpd` in the JSON body with the full commit, a rising number, a time limit, the store, the repository, the branch and the version. The reply is JSON with a `code`.
+- `ghpd_seq_<source id>`: the highest number accepted. Never lower or delete it: an old message could then put an old build back.
+- `ghpd_target_<source id>`: the number and, while a deploy waits or runs, what it has to deploy.
+- 202 means "queued" or "waiting", not "done". The job is `ghpd_run_central_deploy`. See `includes/class-central.php`.
+
 ### What a deploy does with a folder
 
 For `plugins/my-plugin` everything happens in `plugins/.ghpd/my-plugin/`:
@@ -154,7 +163,7 @@ Required flag: tick it if a missing source folder should fail the deploy. Untick
 8. **Activate** the synced theme/plugin in WP admin (Appearance → Themes, Plugins → Plugins).
 
 9. **Configure the GitHub webhook**:
-   - Copy the **Payload URL** and **Secret** from the plugin's "Auto-deploy via GitHub webhook" section
+   - Copy the **Payload URL** and **Secret** from "Webhook setup" of the source. The secret is shown only once, after "Add new source". Not seen it? Click "Make a new secret"; the old one stops working at once
    - GitHub repo → Settings → Webhooks → **Add webhook**
    - Payload URL: paste from plugin
    - Content type: **application/json**
@@ -170,7 +179,7 @@ Required flag: tick it if a missing source folder should fail the deploy. Untick
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Webhook delivery 403 "Signature mismatch" | Secret on GitHub != secret in plugin | Click "Regenerate" in plugin, copy new value, paste into GitHub webhook config |
+| Webhook delivery 403 "Signature mismatch" | Secret on GitHub != secret in plugin | Webhook setup → "Make a new secret", copy the new value (shown once), paste it into the GitHub webhook config, and into CSM Central when it sends to this store |
 | 503 "Webhook secret not configured" | Plugin never seeded a secret | Reactivate plugin (activation hook seeds one), or visit settings page once |
 | Delivery 200 but `Ignored: ref ...` | Push was on a branch other than configured | Push to the correct branch, OR change branch in plugin settings |
 | Delivery 202 but no Recent Deploys entry | WP-Cron didn't fire | Visit any frontend URL to wake cron, OR manually click "Deploy now" |
@@ -183,6 +192,8 @@ Required flag: tick it if a missing source folder should fail the deploy. Untick
 | FAIL with "Another deploy is working on ..." | Two deploys at the same time | A webhook deploy tries again by itself after one minute. A manual one: wait and click again |
 | Log row "The deploy was stopped ..." or "PHP stopped during ..." | The host ended PHP (time or memory limit, restart). The row says which version is live | A webhook deploy is tried once more by itself. If that one stops too, look at the PHP limits, then "Deploy now" |
 | Deploy OK, but old PHP code keeps running | WP-Cron runs from the command line and `opcache.validate_timestamps` is off: that process cannot clear the compiled code of the web server | Start the deploy with "Deploy now", or restart PHP |
+| FAIL with "is not as new as the live version" | CSM Central named a commit with a lower version | Nothing was changed. A way back is always a new release. By hand, "Redeploy" still installs any commit |
+| FAIL with "GitHub did not confirm commit" | Wrong commit, no access, or GitHub did not answer | Nothing was changed. Send it again from CSM Central |
 | Plugin activates but no admin menu | Multisite or capability issue | Ensure user has `manage_options` |
 | Deploy works but site shows old content | LiteSpeed/Cloudflare cache | Purge cache; for theme CSS append `?ver=$(date +%s)` to `wp_enqueue_style` |
 
@@ -218,7 +229,7 @@ If a user asks an AI assistant to install this plugin in a new WP project, the A
 > 8. Activate the synced theme/plugin in WP admin.
 >
 > **Phase D — configure GitHub webhook:**
-> 1. Read the Payload URL and Secret displayed in the plugin's "Auto-deploy via GitHub webhook" section.
+> 1. Read the Payload URL and Secret in "Webhook setup" of the source. The secret is shown once; "Make a new secret" replaces it.
 > 2. GitHub repo → Settings → Webhooks → Add webhook.
 > 3. Paste URL + Secret. Content type = application/json. Events = Just the push event. Add webhook.
 > 4. Confirm GitHub Recent Deliveries shows the ping returning 200 "pong".
@@ -244,6 +255,7 @@ If a project needs functionality the plugin doesn't expose, here's where to make
 |---|---|
 | How a folder is replaced, checked and put back | `class-swap.php` |
 | What happens after a deploy was stopped | `class-watch.php` |
+| Deploy messages of CSM Central | `class-central.php` |
 | Different webhook URL | `class-webhook.php::handle_request()` query-var check |
 | Add support for GitLab/Bitbucket | New `class-webhook.php` for the new provider's signature scheme; update `download_zipball()` for their archive endpoint |
 | Send Slack/email notification on deploy | `class-webhook.php::run_async_deploy()` — append a `wp_remote_post` to your webhook URL after the log update |

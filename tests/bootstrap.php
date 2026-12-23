@@ -214,6 +214,7 @@ function get_option($key, $default = false) {
     return $GLOBALS['ghpd_test']['cache'][$key] ?? $default;
 }
 function update_option($key, $value, $autoload = null) {
+    $value = isset($GLOBALS['ghpd_test']['sanitize'][$key]) ? ($GLOBALS['ghpd_test']['sanitize'][$key])($value) : $value;
     ghpd_test_options([$key => $value] + ghpd_test_options());
     if (isset($GLOBALS['ghpd_test']['cache'])) {
         $GLOBALS['ghpd_test']['cache'][$key] = $value;
@@ -227,8 +228,72 @@ function delete_transient($key) { return update_option('_transient_' . $key, fal
 function wp_next_scheduled($hook, $args = []) { return $GLOBALS['ghpd_test']['events'][$hook . serialize($args)] ?? false; }
 function wp_schedule_single_event($time, $hook, $args = []) { $GLOBALS['ghpd_test']['events'][$hook . serialize($args)] = $time; return true; }
 
+function delete_option($key) {
+    $GLOBALS['wpdb']->query($GLOBALS['wpdb']->prepare('DELETE FROM wp_options WHERE option_name = %s', $key));
+    ghpd_test_options(array_diff_key(ghpd_test_options(), [$key => true]));
+    unset($GLOBALS['ghpd_test']['cache']);
+    return true;
+}
+function register_setting($group, $key, $args = []) { $GLOBALS['ghpd_test']['sanitize'][$key] = $args['sanitize_callback']; }
+function spawn_cron() { $GLOBALS['ghpd_test']['spawned'] = ($GLOBALS['ghpd_test']['spawned'] ?? 0) + 1; }
+function site_url($path = '') { return 'https://Shop.example.com' . $path; }
+function home_url($path = '') { return 'https://www.example.com:8443' . $path; }
+function admin_url($path = '') { return 'https://shop.example.com/wp-admin/' . $path; }
+function wp_parse_url($url, $part = -1) { return parse_url($url, $part); }
+function wp_json_encode($data, $flags = 0) { return json_encode($data, $flags); }
+function get_current_user_id() { return 7; }
+function current_user_can($cap) { return true; }
+function __($text, $domain = '') { return $text; }
+function esc_html__($text, $domain = '') { return esc_html($text); }
+function esc_html_e($text, $domain = '') { echo esc_html($text); }
+function esc_attr_e($text, $domain = '') { echo esc_html($text); }
+function esc_html($text) { return htmlspecialchars((string) $text, ENT_QUOTES); }
+function esc_attr($text) { return esc_html($text); }
+function esc_url($text) { return esc_html($text); }
+function esc_url_raw($text) { return $text; }
+function esc_js($text) { return $text; }
+function checked($value) { echo $value ? 'checked' : ''; }
+function settings_errors($name = '') {}
+function settings_fields($group) {}
+function wp_nonce_field($action) {}
+function wp_create_nonce($action) { return 'nonce'; }
+
+/**
+ * The options table for the few statements that go past the options cache. SQLite in memory
+ * runs them for real; only the spelling differs from MySQL.
+ */
+final class Fake_Wpdb {
+
+    public string $options = 'wp_options';
+    public bool $is_down   = false;
+    private PDO $db;
+
+    public function __construct() {
+        $this->db = new PDO('sqlite::memory:');
+        $this->db->exec('CREATE TABLE wp_options (option_name TEXT PRIMARY KEY, option_value TEXT, autoload TEXT)');
+        $this->db->sqliteCreateFunction('SUBSTRING_INDEX', static fn($text, $by, $n) => explode($by, (string) $text)[0], 3);
+    }
+
+    public function prepare($sql, ...$args) {
+        $next = static function (array $m) use (&$args): string {
+            $value = array_shift($args);
+            return $m[0] === '%d' ? (string) (int) $value : $GLOBALS['wpdb']->quote((string) $value);
+        };
+        return preg_replace_callback('/%[sd]/', $next, $sql);
+    }
+    public function quote(string $text): string { return $this->db->quote($text); }
+    public function query($sql) {
+        return $this->is_down ? false : $this->db->exec(strtr($sql, ['INSERT IGNORE' => 'INSERT OR IGNORE', 'AS UNSIGNED' => 'AS INTEGER']));
+    }
+    public function get_var($sql) {
+        $value = $this->is_down ? false : $this->db->query($sql)->fetchColumn();
+        return $value === false ? null : $value;
+    }
+}
+
 /** GitHub: the zip of the test for the zipball address, a commit for the commits address. */
 function wp_remote_get($url, $args = []) {
+    isset($GLOBALS['ghpd_test']['on_request']) && ($GLOBALS['ghpd_test']['on_request'])($url);
     if (str_contains($url, '/zipball/')) {
         copy(GHPD_TEST_ROOT . '/github.zip', $args['filename']);
         if (isset($GLOBALS['ghpd_test']['on_download'])) {
@@ -236,7 +301,7 @@ function wp_remote_get($url, $args = []) {
         }
         return ['code' => 200, 'body' => ''];
     }
-    return ['code' => 200, 'body' => json_encode(['sha' => str_repeat('a', 40), 'commit' => ['message' => 'Test', 'author' => ['name' => 'T', 'date' => 'd']]])];
+    return ['code' => 200, 'body' => json_encode(['sha' => $GLOBALS['ghpd_test']['sha'] ?? str_repeat('a', 40), 'commit' => ['message' => 'Test', 'author' => ['name' => 'T', 'date' => 'd']]])];
 }
 function wp_remote_retrieve_response_code($response) { return $response['code']; }
 function wp_remote_retrieve_body($response) { return $response['body']; }

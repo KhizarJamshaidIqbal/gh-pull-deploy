@@ -57,6 +57,7 @@ class GHPullDeploy_Deployer {
      *                         delete the live folder and copy the new one, as before 0.7.0.
      * @param string $source_id   For the log row of a deploy that was stopped.
      * @param bool   $queue_again Queue the webhook job of that source once more when this deploy is stopped.
+     * @param bool   $is_named    CSM Central named $ref: deploy exactly this commit or nothing, and never a lower version.
      * @return array {success: bool, message: string, log: string[], commit_sha: ?string,
      *                commit_message: ?string, commit_author: ?string, commit_date: ?string, repo: string,
      *                busy: bool (another deploy holds the same folder; try again later)}
@@ -69,7 +70,8 @@ class GHPullDeploy_Deployer {
         string $ref = '',
         bool $allow_delete_first = false,
         string $source_id = '',
-        bool $queue_again = false
+        bool $queue_again = false,
+        bool $is_named = false
     ): array {
         $this->log     = [];
         $this->folders = [];
@@ -78,7 +80,7 @@ class GHPullDeploy_Deployer {
         $this->is_live = false;
         $this->tmp_dir = null;
         $this->run     = GHPullDeploy_Swap::new_run();
-        $this->watch   = new GHPullDeploy_Watch($this->run, $repo, $source_id, $queue_again);
+        $this->watch   = new GHPullDeploy_Watch($this->run, $repo, $source_id, $queue_again, $is_named ? GHPullDeploy_Central::JOB : 'ghpd_run_webhook_deploy');
         $this->prepare_php();
 
         try {
@@ -91,6 +93,9 @@ class GHPullDeploy_Deployer {
             $ref = trim($ref);
             if ($ref !== '' && !preg_match('#^[0-9a-f]{7,40}$#', $ref)) {
                 throw new Exception('Commit ref must be a 7–40 character hex SHA.');
+            }
+            if ($is_named && strlen($ref) !== 40) {
+                throw new Exception('A named commit needs all 40 characters.');
             }
             // Target ref: a specific commit SHA when redeploying/rolling back, else the
             // branch HEAD (unchanged default). Both are valid GitHub zipball/commit refs.
@@ -168,6 +173,9 @@ class GHPullDeploy_Deployer {
                 throw new Exception('Extracted zip does not contain a single root folder.');
             }
             $this->add_log("Inner dir: " . basename($inner));
+            if ($is_named) {
+                self::check_commit($ref, $meta['sha'], $header_sha, basename($inner));
+            }
 
             // All sources first: a missing one must not stop the deploy after half the folders are live.
             foreach ($mappings as $i => $m) {
@@ -177,6 +185,9 @@ class GHPullDeploy_Deployer {
             }
 
             [$units, $synced, $skipped] = $this->plan($mappings, $inner);
+            if ($is_named) {
+                $this->check_versions($units);
+            }
             $this->replace_folders($units, $allow_delete_first);
             foreach ($synced as $line) {
                 $this->add_log($line);
@@ -259,6 +270,35 @@ class GHPullDeploy_Deployer {
             $units[$root]['parts'][] = [substr($dest, strlen($root)), $src];
         }
         return [$units, $synced, count($mappings) - count($present)];
+    }
+
+    /** GitHub has to confirm the named commit, and the download must not say that it is another one. */
+    private static function check_commit(string $ref, ?string $confirmed, string $header_sha, string $folder): void {
+        if ($confirmed !== $ref) {
+            throw new Exception("GitHub did not confirm commit {$ref} (" . ($confirmed ?? 'no answer') . '). Nothing was changed.');
+        }
+        // GitHub names the folder in the zip owner-repo-<commit>, often shortened.
+        $in_zip = preg_match('/-([0-9a-f]{7,40})$/', $folder, $m) ? $m[1] : 'unknown';
+        foreach ([$header_sha, $in_zip] as $sha) {
+            if ($sha !== 'unknown' && !str_starts_with($ref, $sha)) {
+                throw new Exception("GitHub sent commit {$sha} in place of {$ref}. Nothing was changed.");
+            }
+        }
+    }
+
+    /** An older build on a newer database breaks a store. A way back is always a new release. */
+    private function check_versions(array $units): void {
+        foreach ($units as $dest => ['index' => $i, 'parts' => $parts]) {
+            $live = GHPullDeploy_Swap::version($dest, $dest);
+            if ($live === null) {
+                continue;
+            }
+            $new = GHPullDeploy_Swap::version($parts[0][1], $dest);
+            if ($new === null || version_compare($new, $live, '<')) {
+                throw new Exception("Mapping #{$i}: version " . ($new ?? 'unknown') . " is not as new as the live version {$live}. Nothing was changed.");
+            }
+            $this->add_log("Mapping #{$i}: version {$live} → {$new}");
+        }
     }
 
     /** The shortest of these paths that contains $dest, or $dest itself. */

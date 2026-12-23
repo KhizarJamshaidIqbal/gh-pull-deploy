@@ -3,7 +3,7 @@
  * Plugin Name:       GH Pull Deploy
  * Plugin URI:        https://github.com/KhizarJamshaidIqbal/niagara-blog-custom
  * Description:       Pulls one or more GitHub repositories on push (via webhook) or on demand, and syncs configurable folder mappings into wp-content. Generic — works for any WP site that wants GitOps-style auto-deploy.
- * Version:           0.7.0
+ * Version:           0.8.0
  * Requires at least: 6.5
  * Requires PHP:      8.1
  * Author:            Dreamland Adventure Tourism
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('GHPD_VERSION', '0.7.0');
+define('GHPD_VERSION', '0.8.0');
 define('GHPD_FILE', __FILE__);
 define('GHPD_DIR', plugin_dir_path(__FILE__));
 define('GHPD_URL', plugin_dir_url(__FILE__));
@@ -39,6 +39,7 @@ require_once GHPD_DIR . 'includes/class-watch.php';
 require_once GHPD_DIR . 'includes/class-deployer.php';
 require_once GHPD_DIR . 'includes/class-admin.php';
 require_once GHPD_DIR . 'includes/class-webhook.php';
+require_once GHPD_DIR . 'includes/class-central.php';
 
 add_action('plugins_loaded', function () {
     GHPullDeploy_Watch::heal_after_stop();
@@ -53,6 +54,7 @@ add_action('plugins_loaded', function () {
 add_action('ghpd_run_webhook_deploy', function (string $source_id = '', bool $is_second_try = false) {
     GHPullDeploy_Webhook::run_async_deploy($source_id, $is_second_try);
 }, 10, 2);
+add_action(GHPullDeploy_Central::JOB, [GHPullDeploy_Central::class, 'run_job'], 10, 2);
 
 register_activation_hook(__FILE__, function () {
     if (version_compare(PHP_VERSION, '8.1', '<')) {

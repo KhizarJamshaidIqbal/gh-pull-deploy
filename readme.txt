@@ -3,7 +3,7 @@ Tags: deploy, github, webhook, sync, gitops
 Requires at least: 6.5
 Tested up to: 6.9
 Requires PHP: 8.1
-Stable tag: 0.7.0
+Stable tag: 0.8.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,7 +32,7 @@ See `AI_GUIDE.md` inside the plugin folder for a comprehensive setup walkthrough
 4. Enter GitHub repo, branch, click "Set GitHub token" -> paste a fine-grained PAT
 5. Add at least one mapping (e.g. `child-theme/my-theme` -> `themes/my-theme`)
 6. Save settings -> click "Deploy now" to seed
-7. Configure GitHub webhook with the displayed Payload URL and Secret
+7. Configure GitHub webhook with the displayed Payload URL and the Secret. The secret is shown once after you add a source; "Make a new secret" replaces it
 
 == Frequently Asked Questions ==
 
@@ -45,6 +45,12 @@ For sites where SSH key auth is blocked at the host level, this plugin avoids ne
 Encrypted in `wp_options` via AES-256-CBC keyed by `wp_salt('auth')`. The salt itself lives in `wp-config.php` so a DB-only attacker cannot decrypt without separately compromising the filesystem.
 
 == Changelog ==
+
+= 0.8.0 =
+* Added: CSM Central can send a signed message that names the exact commit. Off until `CSM_CENTRAL_PUBLIC_KEY` is set in wp-config.php. An old or repeated message is refused, and a named commit never installs a lower version.
+* Changed: the webhook secret is no longer shown on the admin page. It is shown once, after you add a source or click "Make a new secret". A secret that is in use keeps working.
+* Changed: a push that arrives during a running deploy is kept and deployed about one minute later. Before, it was dropped.
+* Nothing to set up. Existing sources, tokens, webhooks and mappings work as before.
 
 = 0.7.0 =
 * Changed: a deploy no longer deletes the live folder and then copies the new one. It copies the new version next to the live folder, checks it, and swaps the two folders by renaming. Before, a site ran without the plugin for as long as the copy took, and a copy that failed left it broken.
