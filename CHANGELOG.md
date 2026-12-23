@@ -12,10 +12,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 ### Added
 
 - **Deploy messages of CSM Central** (`GHPullDeploy_Central`, `includes/class-central.php`). A signed message can name the exact commit to deploy. It comes to the same webhook address with the same signature, as one member `ghpd` in the body. **Off** until `wp-config.php` has a usable `CSM_CENTRAL_PUBLIC_KEY`. That key only switches the messages on: version 1 of the message is signed with the webhook secret of the source, not with the key.
-- **An old message is refused.** Each message has a number that must be higher than the last one of that source. The number is claimed in one SQL statement and lives in its own option row (`ghpd_seq_<source>`), so saving the settings does not reset it. Messages that are expired, for another store, repository or branch, or not well formed are refused too, and none of them ever falls back to "deploy the newest commit".
-- **A named commit is deployed exactly or not at all.** The deploy stops before the first live file changes when GitHub does not confirm the commit, when the zip is another commit, or when the version of a plugin or theme would go down. "Deploy", "Redeploy" and a GitHub push have no such version check.
+- **An old message is refused.** Each message has a number that must be higher than the last one of that source. The number is claimed in one SQL statement and lives in its own option row (`ghpd_seq_<source>`), so saving the settings does not reset it. A number more than one year ahead of the clock is refused, because it would block every later message. Messages that are expired, for another store, repository or branch, or not well formed are refused too, and none of them ever falls back to "deploy the newest commit".
+- **A named commit is deployed exactly or not at all.** The deploy stops before the first live file changes when GitHub does not confirm the commit, when the commit is not on the branch of the source, when the zip is another commit, or when the version of a plugin or theme would go down. "Deploy", "Redeploy" and a GitHub push have no such version check.
 - A named deploy that was stopped by the system is tried once more with the same commit.
-- **"Make a new secret"** per source. The old secret stops working at once.
+- **"Make a new secret"** per source. The old secret stops working at once. The message counter of the source starts again, and a deploy of CSM Central that still waits is dropped.
 
 ### Changed
 

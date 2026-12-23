@@ -82,8 +82,9 @@ Each source also has `allow_delete_first` (box "Delete first", off by default). 
 They work only when `wp-config.php` has the line that CSM reads too: `define('CSM_CENTRAL_PUBLIC_KEY', '<key id>:<base64url>');`. The key is only the switch. The messages are signed with the webhook secret of the source, like a GitHub push.
 
 - Same address, one member `ghpd` in the JSON body with the full commit, a rising number, a time limit, the store, the repository, the branch and the version. The reply is JSON with a `code`.
-- `ghpd_seq_<source id>`: the highest number accepted. Never lower or delete it: an old message could then put an old build back.
+- `ghpd_seq_<source id>`: the highest number accepted. Do not change it by hand: an old message could then put an old build back. A number more than one year ahead of the clock is refused, because it would block every later message. "Make a new secret" removes this row and the next one: the old messages no longer fit the new secret, and a waiting deploy is dropped, so send it again from CSM Central.
 - `ghpd_target_<source id>`: the number and, while a deploy waits or runs, what it has to deploy.
+- The commit must be on the branch of the source. The deploy asks GitHub (`/compare/<branch>...<commit>`) before the download and stops unless the answer is `behind` or `identical`. A push and "Redeploy" do not ask.
 - 202 means "queued" or "waiting", not "done". The job is `ghpd_run_central_deploy`. See `includes/class-central.php`.
 
 ### What a deploy does with a folder
@@ -194,6 +195,7 @@ Required flag: tick it if a missing source folder should fail the deploy. Untick
 | Deploy OK, but old PHP code keeps running | WP-Cron runs from the command line and `opcache.validate_timestamps` is off: that process cannot clear the compiled code of the web server | Start the deploy with "Deploy now", or restart PHP |
 | FAIL with "is not as new as the live version" | CSM Central named a commit with a lower version | Nothing was changed. A way back is always a new release. By hand, "Redeploy" still installs any commit |
 | FAIL with "GitHub did not confirm commit" | Wrong commit, no access, or GitHub did not answer | Nothing was changed. Send it again from CSM Central |
+| FAIL with "GitHub did not confirm that commit ... is on branch" | The answer is in brackets. `ahead` or `diverged`: the commit is not merged into the branch of this source, or the branch was rewritten. Else: no access, or GitHub did not answer | Nothing was changed. Merge the commit, or send it again from CSM Central. If nobody of you sent it, click "Make a new secret" |
 | Plugin activates but no admin menu | Multisite or capability issue | Ensure user has `manage_options` |
 | Deploy works but site shows old content | LiteSpeed/Cloudflare cache | Purge cache; for theme CSS append `?ver=$(date +%s)` to `wp_enqueue_style` |
 

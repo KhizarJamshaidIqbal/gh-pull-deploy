@@ -147,7 +147,10 @@ final class GHPullDeploy_Admin {
         exit;
     }
 
-    /** From now on only the new secret opens the webhook of this source. */
+    /**
+     * From now on only the new secret opens the webhook of this source. The counter starts again, and a
+     * deploy of CSM Central that still waits is dropped: somebody else may have sent it with the old secret.
+     */
     public function replace_secret(string $source_id): bool {
         if ($this->find_source($source_id) === null) {
             return false;
@@ -157,7 +160,9 @@ final class GHPullDeploy_Admin {
             fn(array $s) => ($s['id'] ?? '') === $source_id ? ['webhook_secret' => $this->new_secrets[$source_id]] + $s : $s,
             $this->get_sources()
         );
-        update_option(GHPD_SOURCES_KEY, $sources, false);
+        if (update_option(GHPD_SOURCES_KEY, $sources, false)) {
+            GHPullDeploy_Central::forget_source($source_id); // Not while the old secret still works.
+        }
         $this->new_secrets = [];
         $this->show_secret_once($source_id);
         return true;

@@ -157,14 +157,18 @@ final class CentralTest extends GHPD_Deploy_Test_Case {
     }
 
     public function test_a_message_deploys_exactly_the_named_commit(): void {
-        $url = null;
-        $GLOBALS['ghpd_test']['on_request'] = static function (string $asked) use (&$url): void { $url ??= $asked; };
+        $asked = [];
+        $GLOBALS['ghpd_test']['on_request'] = static function (string $url) use (&$asked): void { $asked[] = $url; };
 
         self::assertSame([202, ['ok' => true, 'v' => 1, 'code' => 'queued', 'seq' => 1800000000, 'commit' => self::COMMIT]], self::send());
         self::assertSame(1, $GLOBALS['ghpd_test']['spawned']);
         self::run_central();
 
-        self::assertStringEndsWith('/zipball/' . self::COMMIT, (string) $url);
+        self::assertSame([
+            'https://api.github.com/repos/owner/repo/compare/main...' . self::COMMIT,
+            'https://api.github.com/repos/owner/repo/zipball/' . self::COMMIT,
+            'https://api.github.com/repos/owner/repo/commits/' . self::COMMIT,
+        ], $asked);
         self::assert_live('2.0');
         self::assertSame('CSM Central 2.0 dep_1: Deploy complete (1 synced, 0 skipped).', self::last_log()['message']);
         self::assertSame(self::COMMIT, self::last_log()['commit']);
@@ -178,7 +182,8 @@ final class CentralTest extends GHPD_Deploy_Test_Case {
     }
 
     public function test_the_same_or_an_older_message_is_refused(): void {
-        self::send(['seq' => 1800000005]);
+        self::assertSame(202, self::send(['seq' => 999])[0]);
+        self::assertSame(202, self::send(['seq' => 1800000005])[0]); // Compared as numbers, not as text.
         $GLOBALS['ghpd_test']['events'] = [];
         foreach ([1800000005, 1800000004, 999] as $seq) {
             [$status, $reply] = self::send(['seq' => $seq, 'commit' => str_repeat('b', 40)]);
@@ -186,8 +191,35 @@ final class CentralTest extends GHPD_Deploy_Test_Case {
         }
         self::assertSame([], $GLOBALS['ghpd_test']['events']);
         self::assertStringContainsString(self::COMMIT, self::row('ghpd_target_abc'));
-        // Compared as numbers, not as text.
-        self::assertSame(202, self::send(['seq' => 10000000000])[0]);
+    }
+
+    /** One such number would block every later message. CSM Central believes a number up to one year ahead. */
+    public function test_a_number_far_ahead_is_refused_and_not_kept(): void {
+        foreach ([PHP_INT_MAX, time() * 1000, time() + YEAR_IN_SECONDS + 60] as $seq) {
+            self::assert_refused(400, 'bad_message', self::send(['seq' => $seq]));
+            self::assertNull(self::row('ghpd_seq_abc'));
+        }
+        self::assertSame(202, self::send(['seq' => time() + YEAR_IN_SECONDS - 60])[0]);
+    }
+
+    public function test_a_new_secret_starts_the_counter_again_and_drops_a_waiting_deploy(): void {
+        self::send(['seq' => time() + YEAR_IN_SECONDS - 60, 'commit' => str_repeat('e', 40)]);
+        $admin = new GHPullDeploy_Admin();
+        $admin->register_settings();
+        self::assertTrue($admin->replace_secret('abc'));
+
+        self::assertNull(self::row('ghpd_target_abc'));
+        self::run_central(); // The job that was queued for it finds nothing.
+        self::assertSame([], self::log_rows());
+        self::assert_live('1.0');
+
+        self::assertSame(403, self::send(['seq' => time() + YEAR_IN_SECONDS - 30])[0]); // The old secret.
+        self::assertNull(self::row('ghpd_seq_abc'));
+        $secret = get_option(GHPD_SOURCES_KEY)[0]['webhook_secret'];
+        self::assertSame(202, self::post(['ghpd' => self::message()], $secret)[0]);
+        self::run_central();
+        self::assertSame(self::COMMIT, self::last_log()['commit']);
+        self::assert_live('2.0');
     }
 
     public function test_saving_the_settings_does_not_reset_the_counter(): void {
@@ -346,6 +378,40 @@ final class CentralTest extends GHPD_Deploy_Test_Case {
         self::assert_no_leftovers();
         self::assertSame('1800000000', self::row('ghpd_target_abc'));
         self::assertSame([], $GLOBALS['ghpd_test']['events']);
+    }
+
+    /** Seen from the branch: "behind" and "identical" are on it, the others are not. */
+    public static function not_on_the_branch(): array {
+        return [
+            'not merged'       => ['ahead', ['code' => 200, 'body' => '{"status":"ahead"}']],
+            'another history'  => ['diverged', ['code' => 200, 'body' => '{"status":"diverged"}']],
+            'unknown commit'   => ['HTTP 404', ['code' => 404, 'body' => '{"status":"404"}']],
+            'not JSON'         => ['no answer', ['code' => 200, 'body' => 'x']],
+            'no status'        => ['no answer', ['code' => 200, 'body' => '{}']],
+            'no connection'    => ['no answer', new WP_Error('http_request_failed', 'timeout')],
+        ];
+    }
+
+    #[DataProvider('not_on_the_branch')]
+    public function test_it_stops_before_the_download_when_the_commit_is_not_on_the_branch(string $why, mixed $compare): void {
+        $GLOBALS['ghpd_test']['compare']     = $compare;
+        $GLOBALS['ghpd_test']['on_download'] = static fn() => self::fail('it was downloaded');
+        self::assert_stopped('is on branch main (' . $why . ')');
+    }
+
+    public function test_the_newest_commit_of_the_branch_is_on_the_branch(): void {
+        $GLOBALS['ghpd_test']['compare'] = ['code' => 200, 'body' => '{"status":"identical"}'];
+        self::send();
+        self::run_central();
+        self::assert_live('2.0');
+    }
+
+    /** "Redeploy" by hand and a push ask GitHub nothing new. */
+    public function test_only_a_named_commit_is_compared_with_the_branch(): void {
+        $GLOBALS['ghpd_test']['on_request'] = static fn(string $url) => self::assertStringNotContainsString('/compare/', $url);
+        self::push();
+        self::run_queued('ghpd_run_webhook_deploy');
+        self::assert_live('2.0');
     }
 
     public function test_it_stops_when_github_reports_another_commit(): void {

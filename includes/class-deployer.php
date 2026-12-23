@@ -57,7 +57,7 @@ class GHPullDeploy_Deployer {
      *                         delete the live folder and copy the new one, as before 0.7.0.
      * @param string $source_id   For the log row of a deploy that was stopped.
      * @param bool   $queue_again Queue the webhook job of that source once more when this deploy is stopped.
-     * @param bool   $is_named    CSM Central named $ref: deploy exactly this commit or nothing, and never a lower version.
+     * @param bool   $is_named    CSM Central named $ref: deploy exactly this commit or nothing, only from $branch, and never a lower version.
      * @return array {success: bool, message: string, log: string[], commit_sha: ?string,
      *                commit_message: ?string, commit_author: ?string, commit_date: ?string, repo: string,
      *                busy: bool (another deploy holds the same folder; try again later)}
@@ -133,6 +133,9 @@ class GHPullDeploy_Deployer {
             // Before the download, so that of two deploys the later one also fetches the later code.
             $this->lock_folders($mappings);
             $this->remove_stale_tmp_dirs();
+            if ($is_named) {
+                $this->check_branch($repo, $branch, $ref, $token);
+            }
 
             $upload = wp_upload_dir();
             $tmp_dir = trailingslashit($upload['basedir']) . 'ghpd-tmp-' . wp_generate_password(8, false);
@@ -270,6 +273,30 @@ class GHPullDeploy_Deployer {
             $units[$root]['parts'][] = [substr($dest, strlen($root)), $src];
         }
         return [$units, $synced, count($mappings) - count($present)];
+    }
+
+    /**
+     * The named commit has to be on the branch of the source. Else a stolen webhook secret could install
+     * code that was never merged. GitHub says "behind" or "identical" when the branch holds the commit.
+     */
+    private function check_branch(string $repo, string $branch, string $ref, string $token): void {
+        $response = wp_remote_get("https://api.github.com/repos/{$repo}/compare/" . rawurlencode($branch) . "...{$ref}", [
+            'headers' => [
+                'Authorization'        => 'Bearer ' . $token,
+                'Accept'               => 'application/vnd.github+json',
+                'User-Agent'           => 'gh-pull-deploy/' . GHPD_VERSION,
+                'X-GitHub-Api-Version' => '2022-11-28',
+            ],
+            'timeout'   => 15,
+            'sslverify' => true,
+        ]);
+        $code   = is_wp_error($response) ? 0 : (int) wp_remote_retrieve_response_code($response);
+        $data   = $code === 200 ? json_decode(wp_remote_retrieve_body($response), true) : null;
+        $status = is_array($data) && is_string($data['status'] ?? null) ? $data['status'] : '';
+        if (!in_array($status, ['behind', 'identical'], true)) {
+            $answer = $status ?: ($code !== 0 && $code !== 200 ? "HTTP {$code}" : 'no answer');
+            throw new Exception("GitHub did not confirm that commit {$ref} is on branch {$branch} ({$answer}). Nothing was changed.");
+        }
     }
 
     /** GitHub has to confirm the named commit, and the download must not say that it is another one. */

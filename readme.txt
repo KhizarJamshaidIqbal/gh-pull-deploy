@@ -47,7 +47,7 @@ Encrypted in `wp_options` via AES-256-CBC keyed by `wp_salt('auth')`. The salt i
 == Changelog ==
 
 = 0.8.0 =
-* Added: CSM Central can send a signed message that names the exact commit. Off until `CSM_CENTRAL_PUBLIC_KEY` is set in wp-config.php. An old or repeated message is refused, and a named commit never installs a lower version.
+* Added: CSM Central can send a signed message that names the exact commit. Off until `CSM_CENTRAL_PUBLIC_KEY` is set in wp-config.php. An old or repeated message is refused, and a named commit must be on the branch of the source and never installs a lower version.
 * Changed: the webhook secret is no longer shown on the admin page. It is shown once, after you add a source or click "Make a new secret". A secret that is in use keeps working.
 * Changed: a push that arrives during a running deploy is kept and deployed about one minute later. Before, it was dropped.
 * Nothing to set up. Existing sources, tokens, webhooks and mappings work as before.

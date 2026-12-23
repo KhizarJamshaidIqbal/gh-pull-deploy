@@ -20,6 +20,7 @@ define('WP_CONTENT_DIR', GHPD_TEST_ROOT . '/site/wp-content');
 define('WP_PLUGIN_DIR', WP_CONTENT_DIR . '/plugins');
 define('MINUTE_IN_SECONDS', 60);
 define('HOUR_IN_SECONDS', 3600);
+define('YEAR_IN_SECONDS', 31536000);
 define('FS_CHMOD_FILE', 0644);
 define('FS_CHMOD_DIR', 0755);
 
@@ -291,7 +292,7 @@ final class Fake_Wpdb {
     }
 }
 
-/** GitHub: the zip of the test for the zipball address, a commit for the commits address. */
+/** GitHub: the zip of the test for the zipball address, a commit for the commits address, and where a commit stands to the branch. */
 function wp_remote_get($url, $args = []) {
     isset($GLOBALS['ghpd_test']['on_request']) && ($GLOBALS['ghpd_test']['on_request'])($url);
     if (str_contains($url, '/zipball/')) {
@@ -300,6 +301,9 @@ function wp_remote_get($url, $args = []) {
             ($GLOBALS['ghpd_test']['on_download'])();
         }
         return ['code' => 200, 'body' => ''];
+    }
+    if (str_contains($url, '/compare/')) {
+        return $GLOBALS['ghpd_test']['compare'] ?? ['code' => 200, 'body' => '{"status":"behind"}'];
     }
     return ['code' => 200, 'body' => json_encode(['sha' => $GLOBALS['ghpd_test']['sha'] ?? str_repeat('a', 40), 'commit' => ['message' => 'Test', 'author' => ['name' => 'T', 'date' => 'd']]])];
 }

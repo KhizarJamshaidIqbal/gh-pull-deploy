@@ -32,6 +32,8 @@ final class GHPullDeploy_Central {
     private const MAX_BODY         = 4096;
     private const MAX_CLOCK_AHEAD  = 300;
     private const PUBLIC_KEY_BYTES = 32;
+    /** CSM Central numbers by the time in seconds. A huge number would block every later message. */
+    private const MAX_SEQ_AHEAD    = YEAR_IN_SECONDS;
 
     public static function is_on(): bool {
         $text = defined('CSM_CENTRAL_PUBLIC_KEY') ? constant('CSM_CENTRAL_PUBLIC_KEY') : '';
@@ -128,6 +130,7 @@ final class GHPullDeploy_Central {
             && (string) $message['branch'] === (string) ($source['branch'] ?? 'main');
     }
 
+    /** Only for a source that is gone or has a new secret: messages accepted before must stay refused. */
     public static function forget_source(string $source_id): void {
         delete_option('ghpd_seq_' . $source_id);
         delete_option('ghpd_target_' . $source_id);
@@ -149,7 +152,7 @@ final class GHPullDeploy_Central {
                 return false;
             }
         }
-        if (!preg_match('/^[A-Za-z0-9_]{0,40}$/D', $m['id'])) {
+        if ($m['seq'] > time() + self::MAX_SEQ_AHEAD || !preg_match('/^[A-Za-z0-9_]{0,40}$/D', $m['id'])) {
             return false;
         }
         return $m['kind'] === 'test'
